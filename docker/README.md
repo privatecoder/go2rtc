@@ -1,5 +1,6 @@
 > **This fork** (privatecoder/go2rtc, with the Baichuan `bc://` source) publishes only `ghcr.io/privatecoder/go2rtc:<version>`
 > and `:latest`, alpine-based, for `linux/amd64` and `linux/arm64`. The images and variants listed below are upstream's.
+> Replacing a Neolink container with this image: see [examples/neolink_replacement](../examples/neolink_replacement/README.md).
 
 # Docker
 
