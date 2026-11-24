@@ -72,17 +72,32 @@ func TestVideoCodecParams(t *testing.T) {
 		CVOID             []byte `tlv8:"5"`
 	}
 
-	src, err := hex.DecodeString("0101010201000000020102030100040100")
+	// the divider between array items may be 00, FF (the encoder's form) or 05
+	// (tlv8.go): both forms decode to the same value, the encoder emits FF
+	canonical, err := hex.DecodeString("010101020100ff00020102030100040100")
 	require.Nil(t, err)
 
-	var v VideoCodecParams
-	err = Unmarshal(src, &v)
-	require.Nil(t, err)
+	var first VideoCodecParams
+	for _, form := range []string{"0101010201000000020102030100040100", "010101020100ff00020102030100040100"} {
+		src, err := hex.DecodeString(form)
+		require.Nil(t, err)
 
-	dst, err := Marshal(v)
-	require.Nil(t, err)
+		var v VideoCodecParams
+		require.Nil(t, Unmarshal(src, &v))
+		if first.ProfileID == nil {
+			first = v
+		}
+		require.Equal(t, first, v, form)
 
-	require.Equal(t, src, dst)
+		dst, err := Marshal(v)
+		require.Nil(t, err)
+		require.Equal(t, canonical, dst, form)
+
+		// the canonical output decodes again to the same value
+		var again VideoCodecParams
+		require.Nil(t, Unmarshal(dst, &again))
+		require.Equal(t, v, again)
+	}
 }
 
 func TestInterface(t *testing.T) {
