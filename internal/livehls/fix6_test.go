@@ -75,19 +75,13 @@ func TestRetiredCallbackNeverTakesCapacityOrLoss(t *testing.T) {
 	n, _ = in.queued()
 	require.Equal(t, 1, n)
 
-	// the source is replaced while the copy of an admitted AU runs: it is discarded
-	// and its reservation released
+	// the copy and the enqueue are one section (fix-all item 2): there is no
+	// reservation a replacement could leave behind, the queue only ever holds copied AUs
 	in.pop()
-	var calls atomic.Int32
-	in.live = func(epoch uint64) bool { return calls.Add(1) == 1 }
-	in.offer(2, &core.Packet{Payload: []byte{3}})
-	n, b := in.queued()
-	require.Zero(t, n)
-	require.Zero(t, b)
-	in.live = func(uint64) bool { return true }
 	in.offer(2, &core.Packet{Payload: []byte{4}})
-	n, _ = in.queued()
-	require.Equal(t, 1, n, "the reservation of the discarded copy was released")
+	n, b := in.queued()
+	require.Equal(t, 1, n)
+	require.Equal(t, 1, b)
 	require.Zero(t, in.loss.Load())
 }
 

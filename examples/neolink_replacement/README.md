@@ -87,6 +87,22 @@ templates) disables the whole livehls module at startup and the log names the al
 restrict who may fetch it, there is no login on this port. Without `warm: true` the camera is connected on the first request and
 released `idle` after the last one. The module is off when the `livehls` block or its `listen` is missing.
 
+### Changing a stream that live HLS uses
+
+While the livehls module runs, every stream named in `livehls.streams` is **fixed**: the API refuses (HTTP 409, "stream is
+protected") a changed or replaced source (`PUT`/`PATCH` of the stream or of any other name that links to it), deleting it,
+adding a link to it from another name, an incoming publisher (WHIP, RTSP/RTMP/HTTP push, ffmpeg API) and a `play` destination. Reading it
+(RTSP, WebRTC, Frigate, the HLS viewers) and every other stream work as usual. This is deliberate: swapping the source of a stream
+that is being read could open a second connection to the camera, which the one-connection rule forbids.
+
+To change such a stream (new URL, another camera, another alias):
+
+1. Edit `go2rtc.yaml` (the stream under `streams:` and/or the alias under `livehls.streams`).
+2. Restart the container after the old one exited: `docker compose up -d --force-recreate` (Unraid: **Apply**). Clients reconnect on
+   their own, the HLS players retry on the 503 they get while the camera connects.
+
+Streams that are not listed under `livehls.streams` can still be changed at runtime.
+
 ## One connection per stream
 
 Every stream key is **one** connection to the camera while it is watched; RTSP clients, HLS viewers and the `warm` window all share

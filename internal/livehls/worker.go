@@ -174,6 +174,11 @@ func (w *worker) checkLoss() {
 		return
 	}
 	switch le := w.in.lossEpoch.Load(); {
+	case w.in.lossInput.Load() < w.a.inputEpoch.Load():
+		// the loss was charged to an input the alias has fenced since: the fence
+		// already reset everything it could have damaged
+		w.localLoss = l
+		return
 	case le > w.srcEpoch:
 		return // the state change that makes it current is about to be handled
 	case le < w.srcEpoch || !w.srcReady:
@@ -189,7 +194,20 @@ func (w *worker) checkLoss() {
 // testHookBeforePublish lets tests move the clock between Push and publication.
 var testHookBeforePublish func()
 
+// testHookAfterEpoch lets tests run a timer between the worker's epoch checks
+// and its arrival-side silence check.
+var testHookAfterEpoch func()
+
 func (w *worker) process(it item) {
+	// an item that proves post-gap although another silent spell was recorded
+	// during its Push is processed once more, from a fresh segmenter
+	for again, n := true, 0; again && n < 2; n++ {
+		again = w.processOnce(it)
+	}
+}
+
+// processOnce returns true if the item must be processed again.
+func (w *worker) processOnce(it item) bool {
 	a := w.a
 
 	w.checkEpoch()
@@ -198,18 +216,25 @@ func (w *worker) process(it item) {
 	// an item must be valid before it can cause any transition: one of a
 	// retired source, an older input epoch or a loss fence is dropped silently
 	if !w.srcReady || w.seg == nil || it.srcEpoch != w.srcEpoch || it.inputEpoch != w.inputEpoch || it.loss != w.localLoss {
-		return // stale work
+		return false // stale work
 	}
 	if len(it.payload) == 0 {
-		return
+		return false
+	}
+	if testHookAfterEpoch != nil {
+		testHookAfterEpoch()
 	}
 
-	// a gap exposed by the arrival of this very AU (the silence timer may be
-	// late): once per spell, by ingress time. The open GOP is reset; this AU
-	// and everything queued behind it are post-gap and stay valid (the
-	// input epoch is not changed), so the first complete GOP is preserved.
-	if a.silenceFence(w.att, it.arrival) {
-		w.silenceSeen = a.silenceSeq.Load()
+	// The silence state is read once, under the alias mutex, whatever recorded
+	// it: this AU's own arrival (a gap longer than twice the target, once per
+	// spell, judged by ingress time) or a timer that ran earlier, also one that
+	// ran after the epoch checks above. A spell the worker has not applied yet
+	// resets the open GOP BEFORE this AU is pushed; this AU and everything
+	// queued behind it are post-gap and stay valid (the input epoch is not
+	// changed), so the first complete post-gap GOP is preserved.
+	seq := a.silenceCheck(w.att, it.arrival)
+	if seq != w.silenceSeen {
+		w.silenceSeen = seq
 		w.fence("silence")
 	}
 
@@ -224,29 +249,28 @@ func (w *worker) process(it item) {
 	if testHookBeforePublish != nil {
 		testHookBeforePublish()
 	}
-	a.publish(w, it, outs, err, last)
+	return a.publish(w, it, outs, err, last, seq)
 }
 
-// silenceFence reports (and records) a silent spell longer than twice the
-// target ending at this arrival: measured from the last usable AU, or from the
-// activation if there was none. It fences the input once per spell and
-// advances the alias input epoch.
-func (a *alias) silenceFence(att *attachment, arrival time.Time) bool {
+// silenceCheck records a silent spell longer than twice the target ending at
+// this arrival (measured from the last usable AU, or from the activation if
+// there was none), once per spell, and returns the authoritative silence
+// sequence, which includes a spell that a timer recorded.
+func (a *alias) silenceCheck(att *attachment, arrival time.Time) uint64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	r := a.run
 	if r == nil || r != att.run || r.att != att || a.tearing || r.silenceHandled {
-		return false
+		return a.silenceSeq.Load()
 	}
 	ref := r.lastUsable
 	if !r.haveUsable {
 		ref = att.activatedAt
 	}
-	if ref.IsZero() || arrival.Sub(ref) <= 2*a.targetDur() {
-		return false
+	if !ref.IsZero() && arrival.Sub(ref) > 2*a.targetDur() {
+		a.silenceSpellLocked(r)
 	}
-	a.silenceSpellLocked(r)
-	return true
+	return a.silenceSeq.Load()
 }
 
 // sourceDegraded records a source-side problem (loss, unsupported, overflow).

@@ -36,12 +36,21 @@ type sharedCamera struct {
 	mu                  sync.Mutex
 	dials, active, peak int
 	conns               []*sharedConn
+	codecs              []string // codecs[i]: the video codec of dial i (default H.265)
+	controls            []string // optional media ID for each dial
+	closing             bool     // a connection's Stop closes its receiver (as BC, RTSP and DVRIP do)
 }
 
 func (c *sharedCamera) dial() core.Producer {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	conn := &sharedConn{cam: c, done: make(chan struct{})}
+	conn := &sharedConn{cam: c, done: make(chan struct{}), codec: core.CodecH265, closing: c.closing}
+	if c.dials < len(c.codecs) {
+		conn.codec = c.codecs[c.dials]
+	}
+	if c.dials < len(c.controls) {
+		conn.control = c.controls[c.dials]
+	}
 	c.conns = append(c.conns, conn)
 	c.dials++
 	c.active++
@@ -69,6 +78,9 @@ type sharedConn struct {
 	done     chan struct{}
 	once     sync.Once
 	released bool
+	codec    string
+	control  string
+	closing  bool
 }
 
 // GetMedias returns the same media objects on every call, like real producers
@@ -77,8 +89,8 @@ func (c *sharedConn) GetMedias() []*core.Media {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.medias == nil {
-		c.medias = []*core.Media{{Kind: core.KindVideo, Direction: core.DirectionRecvonly,
-			Codecs: []*core.Codec{{Name: core.CodecH265, ClockRate: 90000, PayloadType: core.PayloadTypeRAW}}}}
+		c.medias = []*core.Media{{Kind: core.KindVideo, Direction: core.DirectionRecvonly, ID: c.control,
+			Codecs: []*core.Codec{{Name: c.codec, ClockRate: 90000, PayloadType: core.PayloadTypeRAW}}}}
 	}
 	return c.medias
 }
@@ -92,7 +104,15 @@ func (c *sharedConn) GetTrack(media *core.Media, codec *core.Codec) (*core.Recei
 }
 
 func (c *sharedConn) Start() error { <-c.done; c.release(); return nil }
-func (c *sharedConn) Stop() error  { c.end(); return nil }
+func (c *sharedConn) Stop() error {
+	c.end()
+	if c.closing {
+		if r := c.receiver(); r != nil {
+			r.Close() // the physical stop closes the receiver
+		}
+	}
+	return nil
+}
 
 func (c *sharedConn) end() {
 	c.once.Do(func() { close(c.done) })

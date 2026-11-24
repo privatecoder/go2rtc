@@ -60,16 +60,35 @@ func (s *Seconds) UnmarshalYAML(n *yaml.Node) error {
 }
 
 // UnmarshalYAML decodes the block on top of the values already in c (the
-// defaults) and rejects an explicit `target: null`, which the decoder would
-// otherwise treat as "keep the default".
+// defaults) and rejects an effective null for target, idle, startup_wait and
+// outage_grace: the decoder would otherwise treat it as "keep the default".
+// "Effective" means after the decoder resolved aliases and merge keys, so
+// `target: *null`, `<<: *base` carrying a null and nested merges are caught,
+// while an explicit valid value overriding an inherited null is accepted.
 func (c *Config) UnmarshalYAML(n *yaml.Node) error {
-	if n.Kind == yaml.MappingNode {
-		for i := 0; i+1 < len(n.Content); i += 2 {
-			if n.Content[i].Value == "target" && n.Content[i+1].Tag == "!!null" {
-				return configError("livehls: target must not be null")
-			}
-		}
+	// the probe is pre-seeded with copies of the current values: a field that is
+	// absent keeps its pointer, a null of any origin clears it
+	target, idle, wait, grace := c.Target, c.Idle, c.StartupWait, c.OutageGrace
+	probe := struct {
+		Target      *Seconds       `yaml:"target"`
+		Idle        *time.Duration `yaml:"idle"`
+		StartupWait *time.Duration `yaml:"startup_wait"`
+		OutageGrace *time.Duration `yaml:"outage_grace"`
+	}{&target, &idle, &wait, &grace}
+	if err := n.Decode(&probe); err != nil {
+		return err
 	}
+	switch {
+	case probe.Target == nil:
+		return configError("livehls: target must not be null")
+	case probe.Idle == nil:
+		return configError("livehls: idle must not be null")
+	case probe.StartupWait == nil:
+		return configError("livehls: startup_wait must not be null")
+	case probe.OutageGrace == nil:
+		return configError("livehls: outage_grace must not be null")
+	}
+
 	type plain Config
 	return n.Decode((*plain)(c))
 }

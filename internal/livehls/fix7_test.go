@@ -1,6 +1,7 @@
 package livehls
 
 import (
+	"errors"
 	"net"
 	"sync"
 	"testing"
@@ -61,11 +62,18 @@ func TestFailedBindLeavesNothingOnTheSuccessor(t *testing.T) {
 type gatedConsumer struct {
 	core.Consumer
 	entered, gate chan struct{}
+	fail          bool
 }
 
 func (g *gatedConsumer) AddTrack(m *core.Media, c *core.Codec, r *core.Receiver) error {
 	close(g.entered)
 	<-g.gate
+	if g.fail {
+		// The reader's binding survives a reconnect (the readers are bound to the
+		// producer's own binding receiver), so the failure of the add is the
+		// consumer's own here: the admission is rolled back across the reconnect.
+		return errors.New("test: the add fails after the reconnect")
+	}
 	return g.Consumer.AddTrack(m, c, r)
 }
 
@@ -92,7 +100,7 @@ func TestFailedLateAttachLeavesNoCameraSession(t *testing.T) {
 	cfg.Streams = map[string]AliasConfig{"late": {Stream: "late/main", Warm: true}}
 	svc, err := New(cfg, Deps{Logger: zerolog.Nop(), Scheme: sharedScheme, Clock: clock,
 		Attach: func(s *streams.Stream, c core.Consumer) error {
-			return s.AddConsumer(&gatedConsumer{Consumer: c, entered: entered, gate: gate})
+			return s.AddConsumer(&gatedConsumer{Consumer: c, entered: entered, gate: gate, fail: true})
 		}})
 	require.NoError(t, err)
 	require.NoError(t, svc.Start())

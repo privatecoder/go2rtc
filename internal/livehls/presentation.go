@@ -29,8 +29,11 @@ func (w *worker) currentLocked(it item) bool {
 	return st.Kind == srcReady && st.Epoch == w.srcEpoch && w.srcReady
 }
 
-// publish applies the outputs of one Push if their work is still current.
-func (a *alias) publish(w *worker, it item, outs []mediahls.Output, err error, lastSample time.Time) {
+// publish applies the outputs of one Push if their work is still current. seq
+// is the silence sequence the Push ran under. It returns true if the item is
+// post-gap and must be processed again from a fresh segmenter (another spell
+// was recorded while it was pushed).
+func (a *alias) publish(w *worker, it item, outs []mediahls.Output, err error, lastSample time.Time, seq uint64) (again bool) {
 	a.mu.Lock()
 	now := a.now()
 	// time-based transitions are applied before the final identity check, even
@@ -41,7 +44,21 @@ func (a *alias) publish(w *worker, it item, outs []mediahls.Output, err error, l
 		// superseded work: drop the entire result and reset private segmentation state
 		a.mu.Unlock()
 		w.fence("superseded")
-		return
+		return false
+	}
+	// A silent spell recorded while this AU was pushed (a late timer) makes the
+	// output obsolete: the segmenter held pre-gap state. The output is dropped.
+	// If this very AU arrived after the gap it is the opening of the first
+	// post-gap GOP and is processed again, from a fresh segmenter; the
+	// attachment, source, loss, input epoch and grace were rechecked just above.
+	if a.silenceSeq.Load() != seq {
+		post := false
+		if r := a.run; r != nil && r.att == w.att {
+			post = it.arrival.Sub(a.silenceRefLocked(r, w.att)) > 2*a.targetDur()
+		}
+		a.mu.Unlock()
+		w.fence("silence during push")
+		return post
 	}
 	// silence is judged here, from ingress arrival stamps and the commit time,
 	// whatever the timers did: (a) no input at all for longer than the outage
@@ -53,14 +70,14 @@ func (a *alias) publish(w *worker, it item, outs []mediahls.Output, err error, l
 		a.enterOutageLocked(now, "input silent beyond grace")
 		a.mu.Unlock()
 		w.fence("outage")
-		return
+		return false
 	}
 	if hasSegment(outs) && now.Sub(lastSample) > 2*a.targetDur() {
 		a.markDamagedLocked("stale input")
 		a.svc.log.Debug().Str("alias", a.name).Msg("[livehls] stale batch dropped")
 		a.mu.Unlock()
 		w.fence("stale input")
-		return
+		return false
 	}
 	// usable video: an AU the segmenter accepted into an open generation.
 	// An AU that was ignored while waiting for a key or rejected by a budget
@@ -78,6 +95,7 @@ func (a *alias) publish(w *worker, it item, outs []mediahls.Output, err error, l
 	}
 	a.applyOutputsLocked(w, outs, err, now)
 	a.mu.Unlock()
+	return false
 }
 
 func (a *alias) applyOutputsLocked(w *worker, outs []mediahls.Output, err error, now time.Time) {

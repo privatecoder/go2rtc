@@ -390,6 +390,10 @@ func (c *tapConsumer) onEnd(e uint64, next *core.Receiver) {
 		}
 		return
 	}
+	// this observer's own end is running: its handle is retired here, before the
+	// rebind, because Observe's cancel waits for a claimed end and bind would
+	// otherwise wait for the very callback it runs in
+	c.cancel = nil
 	s.mu.Unlock()
 	c.bind(next) // epoch bump, observer moves to the new receiver
 }

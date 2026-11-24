@@ -376,8 +376,12 @@ func TestSourceLossReplacementAndStaleInput(t *testing.T) {
 	attaches := e.attaches.Load()
 	f.src.set(srcRemoved, h265Codec())
 	e.waitFor("removed consumer", func() bool { return e.detaches.Load() == 1 })
-	e.clock.Advance(time.Second)
-	e.waitFor("re-attach", func() bool { return e.attaches.Load() == attaches+1 })
+	// the retry timer is armed by the re-attach goroutine after the removal: advance
+	// until it exists and fires (a single advance can come before it is armed)
+	e.waitFor("re-attach", func() bool {
+		e.clock.Advance(time.Second)
+		return e.attaches.Load() == attaches+1
+	})
 }
 
 func mediaSequence(t *testing.T, pl string) int {

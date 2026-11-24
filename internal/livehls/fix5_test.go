@@ -418,27 +418,27 @@ func within(t *testing.T, what string, f func()) {
 
 // ---- stage 3: publication timing, config, bounded identity, OPTIONS * ----
 
-func TestMissedPublicationIsDetectedAfterOneTarget(t *testing.T) {
+func TestMissedPublicationIsDetectedAfterOneAndAHalfTargets(t *testing.T) {
 	e, f := warmEnv(t, nil)
 	e.waitFor("attached", func() bool { return e.snap().Attached })
 
-	// starting, no first publication: one target after the activation
+	// starting, no first publication: 1.5 targets after the activation
 	e.a.mu.Lock()
 	activated := e.a.run.att.activatedAt
 	e.a.mu.Unlock()
-	e.advanceTo(activated.Add(time.Second)) // exactly one target: not yet
+	e.advanceTo(activated.Add(1500 * time.Millisecond)) // at the threshold: not yet
 	require.Equal(t, stateStarting, e.snap().State)
-	e.advanceTo(activated.Add(time.Second + time.Nanosecond))
+	e.advanceTo(activated.Add(1500*time.Millisecond + time.Nanosecond))
 	e.waitState(stateDegraded)
 	require.Contains(t, e.snap().Reason, "first publication")
 
-	// live: one target after the last publication
+	// live: 1.5 targets after the last publication
 	f.pump(6)
 	e.waitState(stateLive)
 	last := e.lastPub()
-	e.advanceTo(last.Add(time.Second))
+	e.advanceTo(last.Add(1500 * time.Millisecond))
 	require.Equal(t, stateLive, e.snap().State)
-	e.advanceTo(last.Add(time.Second + time.Nanosecond))
+	e.advanceTo(last.Add(1500*time.Millisecond + time.Nanosecond))
 	e.waitState(stateDegraded)
 	require.Contains(t, e.snap().Reason, "no publication")
 }

@@ -8,6 +8,7 @@ import (
 
 	"github.com/AlexxIT/go2rtc/internal/streams"
 	mediahls "github.com/AlexxIT/go2rtc/pkg/livehls"
+	"github.com/rs/zerolog"
 )
 
 type state uint8
@@ -77,28 +78,29 @@ type alias struct {
 	cfg    AliasConfig
 	stream *streams.Stream
 
-	mu          sync.Mutex
-	state       state
-	run         *run
-	nextRunID   uint64
-	nextAttID   uint64
-	tearing     bool // an idle/shutdown teardown is running
-	cleaning    int  // terminal-removal cleanups (detach + worker exit) still running
-	waiters     int  // HTTP requests waiting for their first segment
-	revoked     bool // the source became ineligible: unavailable until restart
-	lastDemand  time.Time
-	hasDemand   bool
-	notify      chan struct{} // replaced and closed on every change that waiters care about
-	win         *mediahls.Window
-	pubGen      uint64
-	pubSeq      uint32
-	retired     map[string]mediahls.RetiredObject
-	lastPublish time.Time
-	havePublish bool
-	failCount   int
-	timer       Timer
-	timerGen    uint64
-	reason      string
+	mu             sync.Mutex
+	state          state
+	run            *run
+	nextRunID      uint64
+	nextAttID      uint64
+	tearing        bool // an idle/shutdown teardown is running
+	cleaning       int  // terminal-removal cleanups (detach + worker exit) still running
+	waiters        int  // HTTP requests waiting for their first segment
+	revoked        bool // the source became ineligible: unavailable until restart
+	lastDemand     time.Time
+	hasDemand      bool
+	notify         chan struct{} // replaced and closed on every change that waiters care about
+	win            *mediahls.Window
+	pubGen         uint64
+	pubSeq         uint32
+	retired        map[string]mediahls.RetiredObject
+	lastPublish    time.Time
+	havePublish    bool
+	failCount      int
+	timer          Timer
+	timerGen       uint64
+	reason         string
+	degradedInfoAt time.Time // pending info notice for a spell that began while live
 
 	inputEpoch atomic.Uint64 // fences queued input; bumped on grace expiry, outage and release
 	silenceSeq atomic.Uint64 // counts silent spells: a worker resets its segmenter, queued post-gap input stays valid
@@ -157,14 +159,36 @@ func (a *alias) setStateLocked(s state, reason string) {
 		return
 	}
 	old := a.state
+	level := zerolog.InfoLevel
+	if old == stateDegraded {
+		// A recovery or teardown can beat a delayed diagnostic timer.
+		a.reportDegradedLocked(a.now())
+		if s == stateLive && !a.degradedInfoAt.IsZero() {
+			level = zerolog.DebugLevel
+		}
+		a.degradedInfoAt = time.Time{}
+	} else if old == stateLive && s == stateDegraded {
+		level = zerolog.DebugLevel
+	}
 	a.state = s
 	a.reason = reason
-	e := a.svc.log.Info().Str("alias", a.name).Str("from", old.String()).Str("to", s.String()).Str("reason", reason)
+	a.stateEventLocked(level).Str("from", old.String()).Str("to", s.String()).Msg("[livehls] state")
+	a.broadcastLocked()
+}
+
+func (a *alias) stateEventLocked(level zerolog.Level) *zerolog.Event {
+	e := a.svc.log.WithLevel(level).Str("alias", a.name).Str("reason", a.reason)
 	if a.run != nil && a.run.att != nil {
 		e = e.Uint64("attachment", a.run.att.id)
 	}
-	e.Uint64("generation", a.pubGen).Uint32("sequence", a.pubSeq).Msg("[livehls] state")
-	a.broadcastLocked()
+	return e.Uint64("generation", a.pubGen).Uint32("sequence", a.pubSeq)
+}
+
+func (a *alias) reportDegradedLocked(now time.Time) {
+	if !a.degradedInfoAt.IsZero() && !now.Before(a.degradedInfoAt) {
+		a.stateEventLocked(zerolog.InfoLevel).Str("state", stateDegraded.String()).Msg("[livehls] still degraded")
+		a.degradedInfoAt = time.Time{}
+	}
 }
 
 func (a *alias) broadcastLocked() {
@@ -458,9 +482,32 @@ func (a *alias) retireLocked(now time.Time) {
 
 func (a *alias) markDamagedLocked(reason string) {
 	a.drops.Add(1)
-	if a.state == stateStarting || a.state == stateLive {
+	switch a.state {
+	case stateLive:
+		a.degradeLiveLocked(reason, a.now())
+	case stateStarting:
 		a.setStateLocked(stateDegraded, reason)
 	}
+}
+
+func (a *alias) degradeLiveLocked(reason string, since time.Time) {
+	a.degradedInfoAt = since.Add(2*a.targetDur() + time.Nanosecond)
+	a.setStateLocked(stateDegraded, reason)
+}
+
+// The first instant strictly beyond 1.5 targets is shared by the timer and
+// elapsed-time checks at publication and on HTTP requests.
+func (a *alias) missedPublicationAtLocked() time.Time {
+	var base time.Time
+	switch {
+	case a.state == stateLive:
+		base = a.lastPublish
+	case a.state == stateStarting && !a.havePublish && a.run.att != nil && a.run.att.attached:
+		base = a.run.att.activatedAt
+	default:
+		return time.Time{}
+	}
+	return base.Add(3*a.targetDur()/2 + time.Nanosecond)
 }
 
 // fenceInputLocked invalidates queued input and all work in flight: workers
@@ -497,15 +544,14 @@ func (a *alias) applyExpiryLocked(now time.Time) {
 			return
 		}
 	}
-	// a missed publication (one target after the last one, or after the
-	// activation if there was none), also when its timer is late
-	switch r := a.run; {
-	case a.state == stateLive && now.Sub(a.lastPublish) > a.targetDur():
-		a.setStateLocked(stateDegraded, "no publication")
-	case a.state == stateStarting && !a.havePublish && r.att != nil && r.att.attached &&
-		now.Sub(r.att.activatedAt) > a.targetDur():
-		a.setStateLocked(stateDegraded, "no first publication")
+	if at := a.missedPublicationAtLocked(); !at.IsZero() && !now.Before(at) {
+		if a.state == stateLive {
+			a.degradeLiveLocked("no publication", a.lastPublish)
+		} else {
+			a.setStateLocked(stateDegraded, "no first publication")
+		}
 	}
+	a.reportDegradedLocked(now)
 }
 
 func (a *alias) graceBaseLocked() time.Time {
@@ -554,14 +600,11 @@ func (a *alias) rescheduleLocked() {
 		case stateStarting, stateLive, stateDegraded:
 			consider(a.graceBaseLocked().Add(a.svc.cfg.OutageGrace))
 		}
-		// a missed publication: more than one target after the last publication,
-		// or after the activation if there was none; distinct from the
-		// two-target silence and from the outage grace
-		switch {
-		case a.state == stateLive:
-			consider(a.lastPublish.Add(a.targetDur() + time.Nanosecond))
-		case a.state == stateStarting && !a.havePublish && r.att != nil && r.att.attached:
-			consider(r.att.activatedAt.Add(a.targetDur() + time.Nanosecond))
+		if at := a.missedPublicationAtLocked(); !at.IsZero() {
+			consider(at)
+		}
+		if !a.degradedInfoAt.IsZero() {
+			consider(a.degradedInfoAt)
 		}
 		if att := r.att; att != nil && att.attached && !r.silenceHandled {
 			consider(a.silenceRefLocked(r, att).Add(2*a.targetDur() + time.Nanosecond))
