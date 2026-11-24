@@ -19,6 +19,8 @@ type Receiver struct {
 
 	Bytes   int `json:"bytes,omitempty"`
 	Packets int `json:"packets,omitempty"`
+
+	obs observerSet // additive tap, see Observe
 }
 
 func NewReceiver(media *Media, codec *Codec) *Receiver {
@@ -29,6 +31,7 @@ func NewReceiver(media *Media, codec *Codec) *Receiver {
 	r.Input = func(packet *Packet) {
 		r.Bytes += len(packet.Payload)
 		r.Packets++
+		r.fanOut(packet)
 		for _, child := range r.childs {
 			child.Input(packet)
 		}
@@ -53,10 +56,12 @@ func (r *Receiver) Senders() []*Sender {
 // Deprecated: should be removed
 func (r *Receiver) Replace(target *Receiver) {
 	MoveNode(&target.Node, &r.Node)
+	r.endObservers(target)
 }
 
 func (r *Receiver) Close() {
 	r.Node.Close()
+	r.endObservers(nil)
 }
 
 type Sender struct {
