@@ -65,6 +65,24 @@ func (c *Conn) AddTrack(media *core.Media, codec *core.Codec, track *core.Receiv
 	return nil
 }
 
+// Passive DESCRIBE has not yet advertised this track. Removing its last
+// sender also makes the channel and payload type available to the fallback.
+// An active SETUP has already been sent to the peer.
+func (c *Conn) RollbackStagedTrack() bool {
+	if c.mode != core.ModePassiveConsumer {
+		return false
+	}
+	c.RollbackLastSender()
+	return true
+}
+
+// RollbackTrack undoes a provisional passive track for direct callers.
+func (c *Conn) RollbackTrack(_ *core.Receiver) {
+	if len(c.Senders) != 0 {
+		c.RollbackStagedTrack()
+	}
+}
+
 const (
 	startVideoBuf = 32 * 1024   // 32KB
 	startAudioBuf = 2 * 1024    // 2KB
@@ -93,7 +111,7 @@ func (c *Conn) packetWriter(codec *core.Codec, channel, payloadType uint8) core.
 	}
 
 	handlerFunc := func(packet *rtp.Packet) {
-		if c.state == StateNone {
+		if !c.alive() { // the state is read under its lock (Stop writes it)
 			return
 		}
 
@@ -107,10 +125,6 @@ func (c *Conn) packetWriter(codec *core.Codec, channel, payloadType uint8) core.
 				SSRC:           packet.SSRC,
 			},
 			Payload: packet.Payload,
-		}
-
-		if !video {
-			packet.Marker = true // better to have marker on all audio packets
 		}
 
 		size := rtpHdr + len(packet.Payload)
@@ -138,7 +152,9 @@ func (c *Conn) packetWriter(codec *core.Codec, channel, payloadType uint8) core.
 
 		n += 4 + size
 
-		if !packet.Marker || !c.playOK {
+		// Audio flushes on every packet. Other subscribers may still be
+		// reading the source packet, including its original RTP marker.
+		if (video && !packet.Marker) || !c.playOK.Load() {
 			// collect continious video packets to buffer
 			// or wait OK for PLAY command for backchannel
 			//log.Printf("[rtsp] collecting buffer ok=%t", c.playOK)

@@ -407,6 +407,28 @@ func (c *Conn) Close() error {
 	return c.conn.Close()
 }
 
+// EndSession ends the physical session (TEARDOWN, closing the socket) of a
+// connection whose Start returned, WITHOUT closing its receivers and senders:
+// the readers' graph stays as it is until a reconnect has moved it, while the
+// camera no longer counts this session. Stop does the same and closes the graph.
+func (c *Conn) EndSession() {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if c.state != StateNone {
+		c.state = StateNone
+		_ = c.Close()
+	}
+}
+
+// Interrupt aborts a call that is blocked on the connection (a SETUP waiting for
+// its response) by closing the socket. Unlike Stop and Close it does not take
+// the protocol state lock the blocked call holds and it sends nothing.
+func (c *Conn) Interrupt() {
+	if c.conn != nil {
+		_ = c.conn.Close()
+	}
+}
+
 func (c *Conn) WriteToUDP(b []byte, channel byte) (int, error) {
 	return c.udpConn[channel].WriteToUDP(b, c.udpAddr[channel])
 }

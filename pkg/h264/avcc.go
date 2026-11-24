@@ -16,13 +16,21 @@ func RepairAVCC(codec *core.Codec, handler core.HandlerFunc) core.HandlerFunc {
 	ps := JoinNALU(sps, pps)
 
 	return func(packet *rtp.Packet) {
+		// The packet is shared with the other readers of the track (each sender gets
+		// the same pointer): it is never changed in place, a copy carries the repair.
+		payload := packet.Payload
 		// this can happen for FLV from FFmpeg
-		if NALUType(packet.Payload) == NALUTypeSEI {
-			size := int(binary.BigEndian.Uint32(packet.Payload)) + 4
-			packet.Payload = packet.Payload[size:]
+		if NALUType(payload) == NALUTypeSEI {
+			size := int(binary.BigEndian.Uint32(payload)) + 4
+			payload = payload[size:]
 		}
-		if NALUType(packet.Payload) == NALUTypeIFrame {
-			packet.Payload = Join(ps, packet.Payload)
+		if NALUType(payload) == NALUTypeIFrame {
+			payload = Join(ps, payload)
+		}
+		if len(payload) != len(packet.Payload) || (len(payload) > 0 && &payload[0] != &packet.Payload[0]) {
+			repaired := *packet
+			repaired.Payload = payload
+			packet = &repaired
 		}
 		handler(packet)
 	}

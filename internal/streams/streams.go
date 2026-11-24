@@ -12,6 +12,26 @@ import (
 	"github.com/rs/zerolog"
 )
 
+func init() {
+	// The registry routes are registered by the API right before its listeners
+	// start (the API module initialises first), so a request that arrives while
+	// the streams are still loading reaches apiStreams, which answers 503, and
+	// not the static fallback (404). The module's own Init registers them if
+	// the API did not (no API listener configured or the module list differs).
+	api.BeforeListen(registerAPI)
+}
+
+var registerOnce sync.Once
+
+func registerAPI() {
+	registerOnce.Do(func() {
+		api.HandleFunc("api/streams", apiStreams)
+		api.HandleFunc("api/streams.dot", apiStreamsDOT)
+		api.HandleFunc("api/preload", apiPreload)
+		api.HandleFunc("api/schemes", apiSchemes)
+	})
+}
+
 func Init() {
 	var cfg struct {
 		Streams map[string]any    `yaml:"streams"`
@@ -25,10 +45,8 @@ func Init() {
 
 	load(cfg.Streams)
 
-	api.HandleFunc("api/streams", apiStreams)
-	api.HandleFunc("api/streams.dot", apiStreamsDOT)
-	api.HandleFunc("api/preload", apiPreload)
-	api.HandleFunc("api/schemes", apiSchemes)
+	// normally already registered by the API before it listened (see init)
+	registerAPI()
 
 	if cfg.Publish == nil && cfg.Preload == nil {
 		return
@@ -126,7 +144,22 @@ func New(name string, sources ...string) (*Stream, error) {
 	return stream, nil
 }
 
+// errNameChanged: the name was re-pointed while a PATCH waited for the stream.
+var errNameChanged = errors.New("streams: name changed")
+
+// Patch links or changes the source of a name. A name that was replaced while
+// the change waited for its stream is resolved again.
 func Patch(name string, source string) (*Stream, error) {
+	for attempt := 0; ; attempt++ {
+		stream, err := patchOnce(name, source)
+		if errors.Is(err, errNameChanged) && attempt < 3 {
+			continue
+		}
+		return stream, err
+	}
+}
+
+func patchOnce(name string, source string) (*Stream, error) {
 	streamsMu.Lock()
 	defer streamsMu.Unlock()
 
@@ -168,7 +201,23 @@ func Patch(name string, source string) (*Stream, error) {
 
 	// check an existing stream with this name
 	if stream, ok := streams[name]; ok {
-		if err := stream.SetSource(source); err != nil {
+		// The registry lock is not held while the stream's own lock is awaited
+		// (it can be busy with a producer teardown). The protection check and
+		// the change are one step inside SetSource, ordered against Protect.
+		streamsMu.Unlock()
+		// the name must still resolve to this stream at the moment of the change
+		// (checked under the stream's lock, ordered against Protect and against a
+		// concurrent PUT that replaces the name)
+		err := stream.setSourceIf(source, func() (bool, func()) {
+			streamsMu.Lock()
+			if streams[name] != stream {
+				streamsMu.Unlock()
+				return false, nil
+			}
+			return true, streamsMu.Unlock // held until the URLs are written
+		})
+		streamsMu.Lock() // the deferred Unlock releases it
+		if err != nil {
 			return nil, err
 		}
 		return stream, nil
@@ -237,11 +286,18 @@ func GetAllNames() []string {
 }
 
 func GetAllSources() map[string][]string {
+	// snapshot under the registry lock, ask the streams after releasing it: a
+	// stream's own lock must never be waited for while the registry is held
 	streamsMu.Lock()
-	sources := make(map[string][]string, len(streams))
+	snapshot := make(map[string]*Stream, len(streams))
 	for name, stream := range streams {
-		sources[name] = stream.Sources()
+		snapshot[name] = stream
 	}
 	streamsMu.Unlock()
+
+	sources := make(map[string][]string, len(snapshot))
+	for name, stream := range snapshot {
+		sources[name] = stream.Sources()
+	}
 	return sources
 }

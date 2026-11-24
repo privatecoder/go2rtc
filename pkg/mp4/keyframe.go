@@ -48,6 +48,7 @@ func (c *Keyframe) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
 	c.muxer.AddTrack(track.Codec)
 	init, err := c.muxer.GetInit()
 	if err != nil {
+		c.muxer.RemoveLastTrack()
 		return err
 	}
 
@@ -101,4 +102,10 @@ func (c *Keyframe) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
 
 func (c *Keyframe) WriteTo(wr io.Writer) (int64, error) {
 	return c.wr.WriteTo(wr)
+}
+
+func (c *Keyframe) RollbackStagedTrack() bool {
+	c.RollbackLastSender()
+	c.muxer.RemoveLastTrack()
+	return true
 }

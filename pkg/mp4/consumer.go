@@ -3,6 +3,7 @@ package mp4
 import (
 	"errors"
 	"io"
+	"slices"
 	"sync"
 
 	"github.com/AlexxIT/go2rtc/pkg/aac"
@@ -15,10 +16,17 @@ import (
 
 type Consumer struct {
 	core.Connection
-	wr    *core.WriteBuffer
-	muxer *Muxer
-	mu    sync.Mutex
-	start bool
+	wr         *core.WriteBuffer
+	muxer      *Muxer
+	mu         sync.Mutex
+	audioReady bool
+	slots      []*trackSlot // slots[i] fences Senders[i]
+
+	// What is written before a writer is attached (the buffer WriteTo flushes
+	// first), per track: a rollback removes the fragments of the withdrawn track
+	// only (guarded by mu).
+	attached bool
+	written  []writeRec
 
 	Rotate int `json:"-"`
 	ScaleX int `json:"-"`
@@ -66,23 +74,30 @@ func (c *Consumer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
 	codec := track.Codec.Clone()
 	handler := core.NewSender(media, codec)
 
+	// slot.dead (guarded by c.mu) fences a sender whose binding was rolled back:
+	// a packet that is still queued in it never reaches the muxer, whose track slot
+	// may be reused by the next binding
+	slot := &trackSlot{}
+
 	switch track.Codec.Name {
 	case core.CodecH264:
 		handler.Handler = func(packet *rtp.Packet) {
-			if !c.start {
+			// important to use Mutex because right fragment order
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if slot.dead {
+				return
+			}
+			if !slot.started {
 				if !h264.IsKeyframe(packet.Payload) {
 					return
 				}
-				c.start = true
+				slot.started = true
+				c.audioReady = true
 			}
 
-			// important to use Mutex because right fragment order
-			c.mu.Lock()
 			b := c.muxer.GetPayload(trackID, packet)
-			if n, err := c.wr.Write(b); err == nil {
-				c.Send += n
-			}
-			c.mu.Unlock()
+			c.write(slot, b)
 		}
 
 		if track.Codec.IsRTP() {
@@ -93,20 +108,22 @@ func (c *Consumer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
 
 	case core.CodecH265:
 		handler.Handler = func(packet *rtp.Packet) {
-			if !c.start {
+			// important to use Mutex because right fragment order
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if slot.dead {
+				return
+			}
+			if !slot.started {
 				if !h265.IsKeyframe(packet.Payload) {
 					return
 				}
-				c.start = true
+				slot.started = true
+				c.audioReady = true
 			}
 
-			// important to use Mutex because right fragment order
-			c.mu.Lock()
 			b := c.muxer.GetPayload(trackID, packet)
-			if n, err := c.wr.Write(b); err == nil {
-				c.Send += n
-			}
-			c.mu.Unlock()
+			c.write(slot, b)
 		}
 
 		if track.Codec.IsRTP() {
@@ -117,17 +134,15 @@ func (c *Consumer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
 
 	default:
 		handler.Handler = func(packet *rtp.Packet) {
-			if !c.start {
+			// important to use Mutex because right fragment order
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if slot.dead || !c.audioReady {
 				return
 			}
 
-			// important to use Mutex because right fragment order
-			c.mu.Lock()
 			b := c.muxer.GetPayload(trackID, packet)
-			if n, err := c.wr.Write(b); err == nil {
-				c.Send += n
-			}
-			c.mu.Unlock()
+			c.write(slot, b)
 		}
 
 		switch track.Codec.Name {
@@ -156,20 +171,122 @@ func (c *Consumer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
 		return errors.New(s)
 	}
 
+	// the muxer is shared with the senders of the tracks that already deliver
+	c.mu.Lock()
 	c.muxer.AddTrack(codec)
+	c.Senders = append(c.Senders, handler)
+	c.slots = append(c.slots, slot)
+	c.mu.Unlock()
 
 	handler.HandleRTP(track)
-	c.Senders = append(c.Senders, handler)
 
 	return nil
 }
 
-func (c *Consumer) WriteTo(wr io.Writer) (int64, error) {
-	if len(c.Senders) == 1 && c.Senders[0].Codec.IsAudio() {
-		c.start = true
-	}
+// trackSlot is the rollback fence of one binding.
+type trackSlot struct {
+	dead    bool
+	started bool // a video track delivered its key frame (guarded by Consumer.mu)
+}
 
+type writeRec struct {
+	slot *trackSlot
+	n    int
+}
+
+// write hands a fragment to the output (mu held).
+func (c *Consumer) write(slot *trackSlot, b []byte) {
+	if n, err := c.wr.Write(b); err == nil {
+		c.Send += n
+		if !c.attached {
+			c.written = append(c.written, writeRec{slot, n})
+		}
+	}
+}
+
+// RollbackTrack undoes the AddTrack that was just made for track: the binding
+// turned out dead (the receiver was closed for good meanwhile), so its sender
+// and its muxer track must not stay (the init would advertise a track that never
+// delivers). Only the latest track can be rolled back. What the consumer generated
+// during the provisional admission is discarded (a fragment of the withdrawn
+// track must not precede the init of the track that replaces it), and the sender
+// is quiesced before its slot can be reused: nothing it had queued reaches the
+// muxer.
+func (c *Consumer) RollbackTrack(track *core.Receiver) {
+	n := len(c.Senders)
+	if n == 0 {
+		return
+	}
+	snd, slot := c.Senders[n-1], c.slots[n-1]
+
+	c.mu.Lock()
+	slot.dead = true // from here its handler writes nothing
+	c.mu.Unlock()
+	snd.Close()
+	snd.Wait() // its goroutine finished (it takes c.mu: waited for outside it)
+
+	c.mu.Lock()
+	c.Senders, c.slots = c.Senders[:n-1], c.slots[:n-1]
+	c.muxer.RemoveLastTrack()
+	c.dropWritten(slot)
+	if slot.started {
+		// Audio can continue if another remaining video track has delivered a key frame.
+		c.audioReady = slices.ContainsFunc(c.slots, func(s *trackSlot) bool { return s.started })
+	}
+	c.mu.Unlock()
+}
+
+// dropWritten removes what the withdrawn track produced from the output that is
+// still buffered (mu held). A fragment of the other tracks stays where it is. If the
+// bookkeeping does not match the buffer, or a writer is attached already, nothing
+// that is not the withdrawn track's can be told apart: the buffered output is
+// discarded as a whole (a fragment of the withdrawn track must never reach the
+// reader).
+func (c *Consumer) dropWritten(slot *trackSlot) {
+	if c.attached {
+		return
+	}
+	recs := c.written
+	c.written = nil
+	ok := true
+	c.wr.Rewrite(func(data []byte) []byte {
+		total := 0
+		for _, rec := range recs {
+			total += rec.n
+		}
+		if total != len(data) {
+			ok = false
+			return nil
+		}
+		out := make([]byte, 0, len(data))
+		off := 0
+		for _, rec := range recs {
+			if rec.slot != slot {
+				out = append(out, data[off:off+rec.n]...)
+			}
+			off += rec.n
+		}
+		return out
+	})
+	if !ok {
+		return
+	}
+	for _, rec := range recs {
+		if rec.slot != slot {
+			c.written = append(c.written, rec)
+		}
+	}
+}
+
+func (c *Consumer) WriteTo(wr io.Writer) (int64, error) {
+	c.mu.Lock()
+	if len(c.Senders) == 1 && c.Senders[0].Codec.IsAudio() {
+		c.audioReady = true
+	}
+	c.attached = true
+	c.written = nil
 	init, err := c.muxer.GetInit()
+	c.mu.Unlock()
 	if err != nil {
 		return 0, err
 	}
@@ -181,9 +298,5 @@ func (c *Consumer) WriteTo(wr io.Writer) (int64, error) {
 		PatchVideoScale(init, c.ScaleX, c.ScaleY)
 	}
 
-	if _, err = wr.Write(init); err != nil {
-		return 0, err
-	}
-
-	return c.wr.WriteTo(wr)
+	return c.wr.WriteToWithPrefix(wr, init)
 }

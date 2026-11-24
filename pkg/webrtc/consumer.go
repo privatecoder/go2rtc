@@ -17,9 +17,12 @@ func (c *Conn) GetMedias() []*core.Media {
 func (c *Conn) AddTrack(media *core.Media, codec *core.Codec, track *core.Receiver) error {
 	core.Assert(media.Direction == core.DirectionSendonly)
 
+	c.reusedSender = false
+	c.resampleName = ""
 	for _, sender := range c.Senders {
 		if sender.Codec == codec {
-			sender.Bind(track)
+			c.reusedSender = true
+			sender.RebindOnCommit(track)
 			return nil
 		}
 	}
@@ -69,6 +72,7 @@ func (c *Conn) AddTrack(media *core.Media, codec *core.Codec, track *core.Receiv
 		sender.Handler = pcm.RepackG711(false, sender.Handler)
 
 		if codec.ClockRate == 0 {
+			c.resampleName = codec.Name
 			if codec.Name == core.CodecPCM || codec.Name == core.CodecPCML {
 				codec.Name = core.CodecPCMA
 			}
@@ -87,4 +91,17 @@ func (c *Conn) AddTrack(media *core.Media, codec *core.Codec, track *core.Receiv
 
 	c.Senders = append(c.Senders, sender)
 	return nil
+}
+
+// RollbackStagedTrack runs before GetAnswer activates the transceivers.
+func (c *Conn) RollbackStagedTrack() bool {
+	if c.reusedSender {
+		return true // reattachment has not committed
+	}
+	if c.resampleName != "" {
+		codec := c.Senders[len(c.Senders)-1].Codec
+		codec.Name, codec.ClockRate = c.resampleName, 0
+	}
+	c.RollbackLastSender()
+	return true
 }

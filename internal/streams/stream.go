@@ -51,16 +51,60 @@ func NewStream(source any) *Stream {
 }
 
 func (s *Stream) Sources() []string {
-	sources := make([]string, 0, len(s.producers))
-	for _, prod := range s.producers {
-		sources = append(sources, prod.url)
+	producers := s.producerList()
+	sources := make([]string, 0, len(producers))
+	for _, prod := range producers {
+		sources = append(sources, prod.URL())
 	}
 	return sources
 }
 
-func (s *Stream) SetSource(source string) error {
+// consumerList returns a snapshot of the consumers.
+func (s *Stream) consumerList() []core.Consumer {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]core.Consumer(nil), s.consumers...)
+}
+
+// producerList returns a snapshot of the producers: the list is changed by
+// publisher registration and removal, so it is never ranged over unlocked. The
+// lock is held only for the copy.
+func (s *Stream) producerList() []*Producer {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]*Producer(nil), s.producers...)
+}
+
+// SetSource changes the source of every producer. The protection check and the
+// change are one step under the stream's metadata lock, so a hold taken by
+// Protect cannot slip in between; only leaf locks are taken inside.
+func (s *Stream) SetSource(source string) error { return s.setSourceIf(source, nil) }
+
+// testHookBeforeURLCommit lets tests run code between the validation of a PATCH and
+// its URL commit (a PUT started there must wait for the commit).
+var testHookBeforeURLCommit func()
+
+// setSourceIf is SetSource with a name check that is part of the SAME metadata
+// operation: valid (if not nil) validates the name -> stream mapping and returns
+// with the registry lock HELD (done releases it), so a PUT or DELETE cannot slip
+// in between the validation and the URL commit. Only leaf locks are taken inside
+// (the URL locks of the producers): no transport work happens under the registry
+// lock. Order: stream lock, then registry lock; nothing takes them the other way round.
+func (s *Stream) setSourceIf(source string, valid func() (ok bool, done func())) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.Protected() {
 		return ErrProtected
+	}
+	if valid != nil {
+		ok, done := valid()
+		if !ok {
+			return errNameChanged
+		}
+		defer done()
+	}
+	if testHookBeforeURLCommit != nil {
+		testHookBeforeURLCommit()
 	}
 	for _, prod := range s.producers {
 		prod.SetSource(source)
@@ -97,14 +141,23 @@ func (s *Stream) AddProducer(prod core.Producer) error {
 }
 
 func (s *Stream) RemoveProducer(prod core.Producer) {
+	var removed *Producer
 	s.mu.Lock()
 	for i, producer := range s.producers {
-		if producer.conn == prod {
+		// the connection is read under the producer's state lock (order: s.mu, then p.mu)
+		if producer.currentConn() == prod {
 			s.producers = append(s.producers[:i], s.producers[i+1:]...)
+			removed = producer
 			break
 		}
 	}
 	s.mu.Unlock()
+
+	// the publisher's tracks are gone from the stream: its readers end and the
+	// per-track relays leave the physical receivers (nothing is retained)
+	if removed != nil {
+		removed.releaseBindings()
+	}
 }
 
 func (s *Stream) stopProducers() {
@@ -113,22 +166,14 @@ func (s *Stream) stopProducers() {
 		return
 	}
 
-	s.mu.Lock()
-producers:
-	for _, producer := range s.producers {
-		for _, track := range producer.receivers {
-			if len(track.Senders()) > 0 {
-				continue producers
-			}
-		}
-		for _, track := range producer.senders {
-			if len(track.Senders()) > 0 {
-				continue producers
-			}
-		}
-		producer.stop()
+	// The stream's lock is held only for the snapshot: a producer that has to be
+	// disposed waits for its own transport (a SETUP or a Stop in flight) outside
+	// it, so attaches, publisher changes and the registry are never stalled by it.
+	// The decision is made again right before the disposal, atomically with the
+	// admission of readers (Producer.hold), and with the pending count.
+	for _, producer := range s.producerList() {
+		producer.stopIfIdle(func() bool { return s.pending.Load() == 0 })
 	}
-	s.mu.Unlock()
 }
 
 func (s *Stream) MarshalJSON() ([]byte, error) {
@@ -136,8 +181,8 @@ func (s *Stream) MarshalJSON() ([]byte, error) {
 		Producers []*Producer     `json:"producers"`
 		Consumers []core.Consumer `json:"consumers"`
 	}{
-		Producers: s.producers,
-		Consumers: s.consumers,
+		Producers: s.producerList(),
+		Consumers: s.consumerList(),
 	}
 	return json.Marshal(info)
 }

@@ -126,6 +126,10 @@ func errStatus(err error, def int) int {
 func PublisherStatus(err error) int { return errStatus(err, http.StatusInternalServerError) }
 
 func apiStreamsDOT(w http.ResponseWriter, r *http.Request) {
+	if !ready.Load() {
+		http.Error(w, ErrNotReady.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	query := r.URL.Query()
 
 	dot := make([]byte, 0, 1024)
@@ -149,6 +153,10 @@ func apiStreamsDOT(w http.ResponseWriter, r *http.Request) {
 }
 
 func apiPreload(w http.ResponseWriter, r *http.Request) {
+	if !ready.Load() {
+		http.Error(w, ErrNotReady.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	// GET - return all preloads
 	if r.Method == "GET" {
 		api.ResponseJSON(w, GetPreloads())

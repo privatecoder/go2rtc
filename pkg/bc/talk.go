@@ -146,8 +146,10 @@ func (c *Client) StartTalkCancel(cfg TalkConfig, cancel <-chan struct{}) (*Talk,
 		}
 		c.mu.Unlock()
 
-		// a session that is being reset keeps the slot until the camera answered
-		if !prev.isClosing() {
+		// a session that is being reset keeps the slot until the camera answered;
+		// one that has just finished (state closed, slot not yet cleared by finish)
+		// is waited for as well: only an ACTIVE session makes the call busy
+		if prev.isActive() {
 			return nil, ErrTalkBusy
 		}
 		select {
@@ -169,10 +171,10 @@ func (c *Client) StartTalkCancel(cfg TalkConfig, cancel <-chan struct{}) (*Talk,
 	return t, nil
 }
 
-func (t *Talk) isClosing() bool {
+func (t *Talk) isActive() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.state == talkClosing
+	return t.state == talkActive
 }
 
 func (t *Talk) start(cfg *TalkConfig, cancel <-chan struct{}) error {

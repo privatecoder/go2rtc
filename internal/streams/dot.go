@@ -7,17 +7,18 @@ import (
 )
 
 func AppendDOT(dot []byte, stream *Stream) []byte {
-	for _, prod := range stream.producers {
-		if prod.conn == nil {
+	for _, prod := range stream.producerList() {
+		conn := prod.currentConn()
+		if conn == nil {
 			continue
 		}
-		c, err := marshalConn(prod.conn)
+		c, err := marshalConn(conn)
 		if err != nil {
 			continue
 		}
 		dot = c.appendDOT(dot, "producer")
 	}
-	for _, cons := range stream.consumers {
+	for _, cons := range stream.consumerList() {
 		c, err := marshalConn(cons)
 		if err != nil {
 			continue

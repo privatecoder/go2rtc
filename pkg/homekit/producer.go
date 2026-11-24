@@ -60,6 +60,14 @@ func (c *Client) Conn() net.Conn {
 	return c.hap.Conn
 }
 
+// Interrupt aborts a call that is blocked on the accessory (the discovery over
+// HTTP) by closing the connection.
+func (c *Client) Interrupt() {
+	if c.hap != nil && c.hap.Conn != nil {
+		_ = c.hap.Conn.Close()
+	}
+}
+
 func (c *Client) GetMedias() []*core.Media {
 	if c.Medias != nil {
 		return c.Medias

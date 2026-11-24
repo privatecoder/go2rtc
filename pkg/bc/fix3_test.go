@@ -183,9 +183,21 @@ func TestTalkSessionOrdering(t *testing.T) {
 			defer wg.Done()
 			var enc ADPCMEncoder
 			block, _ := enc.EncodeBlock(nil, t1.DataBytes)
+			// The sender paces on the real output (SendNotify), as a real sender does: an
+			// unpaced loop of 200 queued blocks overflows the client's outbound queue (128,
+			// ErrWriteQueue, which fails the client) whenever the writer lags behind on a
+			// loaded machine before Stop runs. That was the test's own flake, not an
+			// ordering defect.
 			for j := 0; j < 200; j++ {
-				if err := t1.Send(block); err != nil {
+				written, err := t1.SendNotify(block)
+				if err != nil {
 					require.ErrorIs(t, err, ErrTalkStopped)
+					return
+				}
+				select {
+				case <-written:
+				case <-time.After(5 * time.Second):
+					require.Fail(t, "a queued block was never written")
 					return
 				}
 			}

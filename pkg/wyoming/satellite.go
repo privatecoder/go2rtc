@@ -273,3 +273,8 @@ func repack(handler core.HandlerFunc) core.HandlerFunc {
 		}
 	}
 }
+
+func (c *micConsumer) RollbackStagedTrack() bool {
+	c.RollbackLastSender()
+	return true
+}

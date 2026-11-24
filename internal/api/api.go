@@ -75,6 +75,8 @@ func Init() {
 		Handler = middlewareLog(Handler) // 1st
 	}
 
+	runBeforeListen()
+
 	if cfg.Mod.Listen != "" {
 		_, port, _ := net.SplitHostPort(cfg.Mod.Listen)
 		Port, _ = strconv.Atoi(port)
@@ -195,6 +197,39 @@ func Response(w http.ResponseWriter, body any, contentType string) {
 }
 
 const StreamNotFound = "stream not found"
+
+var (
+	beforeListenMu sync.Mutex
+	beforeListen   []func()
+	listenReady    bool // Init got to the point where the hooks ran
+)
+
+// BeforeListen registers a function that Init runs after the API's own routes,
+// the base path, the allow-list and the middleware are set up and before any
+// listener starts: a module can register its routes there, so that no request
+// can reach the static fallback instead of them. A function registered after
+// that point runs immediately.
+func BeforeListen(f func()) {
+	beforeListenMu.Lock()
+	if !listenReady {
+		beforeListen = append(beforeListen, f)
+		beforeListenMu.Unlock()
+		return
+	}
+	beforeListenMu.Unlock()
+	f()
+}
+
+func runBeforeListen() {
+	beforeListenMu.Lock()
+	hooks := beforeListen
+	beforeListen = nil
+	listenReady = true
+	beforeListenMu.Unlock()
+	for _, f := range hooks {
+		f()
+	}
+}
 
 var allowPaths []string
 var basePath string

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -39,7 +40,7 @@ type Conn struct {
 	conn      net.Conn
 	keepalive int
 	mode      core.Mode
-	playOK    bool
+	playOK    atomic.Bool // set by the request loop after PLAY, read by the senders' goroutines
 	playErr   error
 	reader    *bufio.Reader
 	sequence  int
@@ -87,6 +88,23 @@ const (
 	StateSetup
 	StatePlay
 )
+
+// setState changes the state under its lock (the packet writers and Stop read
+// and write it from other goroutines).
+func (c *Conn) setState(s State) {
+	c.stateMu.Lock()
+	c.state = s
+	c.stateMu.Unlock()
+}
+
+// alive reports whether the connection is not in StateNone. The state is changed
+// by Stop and EndSession from other goroutines (under stateMu), so it is read
+// under it too.
+func (c *Conn) alive() bool {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.state != StateNone
+}
 
 func (c *Conn) Handle() (err error) {
 	var timeout time.Duration
@@ -138,7 +156,7 @@ func (c *Conn) Handle() (err error) {
 		go c.handleUDPData(byte(i))
 	}
 
-	for c.state != StateNone {
+	for c.alive() {
 		ts := time.Now()
 
 		_ = c.conn.SetReadDeadline(ts.Add(timeout))
@@ -210,7 +228,7 @@ func (c *Conn) handleTCPData() error {
 			}
 			c.Fire(res)
 			// for playing backchannel only after OK response on play
-			c.playOK = true
+			c.playOK.Store(true)
 			return nil
 
 		case "OPTI", "TEAR", "DESC", "SETU", "PLAY", "PAUS", "RECO", "ANNO", "GET_", "SET_":

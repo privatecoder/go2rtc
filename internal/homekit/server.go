@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/AlexxIT/go2rtc/internal/app"
 	"github.com/AlexxIT/go2rtc/internal/ffmpeg"
@@ -35,16 +36,18 @@ type server struct {
 
 	pairings []string // pairings list
 	conns    []any
+	sessions map[string]*homekit.Consumer // includes pending starts so End can cancel admission
 	mu       sync.Mutex
 
 	accessory *hap.Accessory // HAP accessory
-	consumer  *homekit.Consumer
+	consumer  atomic.Pointer[homekit.Consumer]
 	proxyURL  string
 	setupID   string
 	stream    string // stream name from YAML
 }
 
 func (s *server) MarshalJSON() ([]byte, error) {
+	s.mu.Lock()
 	v := struct {
 		Name       string `json:"name"`
 		DeviceID   string `json:"device_id"`
@@ -58,12 +61,13 @@ func (s *server) MarshalJSON() ([]byte, error) {
 		DeviceID:   s.mdns.Info[hap.TXTDeviceID],
 		CategoryID: s.mdns.Info[hap.TXTCategory],
 		Paired:     len(s.pairings),
-		Conns:      s.conns,
+		Conns:      slices.Clone(s.conns),
 	}
 	if v.Paired == 0 {
 		v.SetupCode = s.hap.Pin
 		v.SetupID = s.setupID
 	}
+	s.mu.Unlock()
 	return json.Marshal(v)
 }
 
@@ -240,7 +244,7 @@ func (s *server) GetCharacteristic(conn net.Conn, aid uint8, iid uint64) any {
 
 	switch char.Type {
 	case camera.TypeSetupEndpoints:
-		consumer := s.consumer
+		consumer := s.consumer.Load()
 		if consumer == nil {
 			return nil
 		}
@@ -275,7 +279,7 @@ func (s *server) SetCharacteristic(conn net.Conn, aid uint8, iid uint64, value a
 
 		consumer := homekit.NewConsumer(conn, srtp2.Server)
 		consumer.SetOffer(&offer)
-		s.consumer = consumer
+		s.consumer.Store(consumer)
 
 	case camera.TypeSelectedStreamConfiguration:
 		var conf camera.SelectedStreamConfiguration
@@ -287,41 +291,79 @@ func (s *server) SetCharacteristic(conn net.Conn, aid uint8, iid uint64, value a
 
 		switch conf.Control.Command {
 		case camera.SessionCommandEnd:
-			for _, consumer := range s.conns {
-				if consumer, ok := consumer.(*homekit.Consumer); ok {
-					if consumer.SessionID() == conf.Control.SessionID {
-						_ = consumer.Stop()
-						return
-					}
-				}
-			}
+			s.endSession(conf.Control.SessionID)
 
 		case camera.SessionCommandStart:
-			consumer := s.consumer
-			if consumer == nil {
-				return
-			}
-
-			if !consumer.SetConfig(&conf) {
-				log.Warn().Msgf("[homekit] wrong config")
-				return
-			}
-
-			s.AddConn(consumer)
-
-			stream := streams.Get(s.stream)
-			if err := stream.AddConsumer(consumer); err != nil {
-				return
-			}
-
-			go func() {
-				_, _ = consumer.WriteTo(nil)
-				stream.RemoveConsumer(consumer)
-
-				s.DelConn(consumer)
-			}()
+			s.startSession(&conf)
 		}
 	}
+}
+
+func (s *server) endSession(id string) {
+	// End can arrive before Start claims the offer, while it is admitting
+	// tracks, or after it publishes the active connection.
+	if offer := s.consumer.Load(); offer != nil && offer.SessionID() == id {
+		s.consumer.CompareAndSwap(offer, nil)
+	}
+	s.mu.Lock()
+	c := s.sessions[id]
+	delete(s.sessions, id)
+	s.mu.Unlock()
+	if c != nil {
+		c.EndStream()
+	}
+}
+
+func (s *server) startSession(conf *camera.SelectedStreamConfiguration) {
+	id := conf.Control.SessionID
+	c := s.consumer.Load()
+	if c == nil || c.SessionID() != id {
+		return
+	}
+
+	s.mu.Lock()
+	if s.sessions[id] != nil || s.consumer.Load() != c {
+		s.mu.Unlock()
+		return
+	}
+	if s.sessions == nil {
+		s.sessions = make(map[string]*homekit.Consumer)
+	}
+	s.sessions[id] = c
+	s.mu.Unlock()
+
+	stream := streams.Get(s.stream)
+	admitted := stream != nil && c.SetConfig(conf) && stream.AddConsumer(c) == nil
+	s.mu.Lock()
+	publish := admitted && s.sessions[id] == c
+	if publish {
+		s.conns = append(s.conns, c)
+	} else {
+		s.consumer.CompareAndSwap(c, nil)
+		if s.sessions[id] == c {
+			delete(s.sessions, id)
+		}
+	}
+	s.mu.Unlock()
+	if !publish {
+		c.AbortAdmission()
+		if admitted {
+			stream.RemoveConsumer(c)
+		}
+		return
+	}
+
+	go func() {
+		_, _ = c.WriteTo(nil)
+		stream.RemoveConsumer(c)
+		s.DelConn(c)
+		s.consumer.CompareAndSwap(c, nil)
+		s.mu.Lock()
+		if s.sessions[id] == c {
+			delete(s.sessions, id)
+		}
+		s.mu.Unlock()
+	}()
 }
 
 func (s *server) GetImage(conn net.Conn, width, height int) []byte {

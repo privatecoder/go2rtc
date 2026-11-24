@@ -25,27 +25,48 @@ var sessionsMu sync.Mutex // sessions is written by handlers and by peer-state c
 
 var errPeerClosed = errors.New("webrtc: peer closed during admission")
 
-// admitSession registers the session first, then asks the stream to admit the
-// publisher; the peer's close callback (takeSession + RemoveProducer) and this
-// function agree on a single owner: if the callback took the session meanwhile,
-// the producer that was admitted afterwards is removed again, so neither a dead
-// session entry nor a dead producer stays. afterRegister runs right after the registration and before the admission (the handler
-// installs the peer's close callback there, so a close can never precede the registration).
-func admitSession(stream *streams.Stream, prod *webrtc.Conn, id string, afterRegister func()) error {
+// whipPeer remembers that a WHIP peer closed, also while its session has no
+// map entry yet. The flag is guarded by sessionsMu, the mutex that also guards
+// the session map, so "refuse a closed peer or install its entry" is one step.
+type whipPeer struct{ closed bool }
+
+// closePeer is the peer's close handler (the handler installs it on the new
+// connection before any signalling can start): it records the closure and takes
+// the session if it exists, then removes the producer outside the mutex.
+func (p *whipPeer) closePeer(stream *streams.Stream, prod *webrtc.Conn, id string) {
 	sessionsMu.Lock()
+	p.closed = true
+	delete(sessions, id)
+	sessionsMu.Unlock()
+	stream.RemoveProducer(prod)
+}
+
+// admitSession registers the session and asks the stream to admit the
+// publisher. A peer that already closed is refused before anything is
+// registered. The peer's close handler (closePeer) and this function agree on
+// the mutex: if the peer closes after the registration, the producer admitted
+// afterwards is removed again, so neither a dead session entry nor a dead
+// producer stays.
+func admitSession(stream *streams.Stream, prod *webrtc.Conn, id string, peer *whipPeer) error {
+	sessionsMu.Lock()
+	if peer.closed {
+		sessionsMu.Unlock()
+		return errPeerClosed
+	}
 	sessions[id] = prod
 	sessionsMu.Unlock()
-	if afterRegister != nil {
-		afterRegister()
-	}
+
 	if err := stream.AddProducer(prod); err != nil {
 		takeSession(id)
 		return err
 	}
+
 	sessionsMu.Lock()
 	_, alive := sessions[id]
+	closed := peer.closed
 	sessionsMu.Unlock()
-	if !alive {
+	if !alive || closed {
+		takeSession(id)
 		stream.RemoveProducer(prod)
 		return errPeerClosed
 	}
@@ -239,8 +260,19 @@ func inputWebRTC(w http.ResponseWriter, r *http.Request) {
 	prod.Protocol = "http"
 	prod.UserAgent = r.UserAgent()
 
+	// the close handler is installed before any signalling can start, so no
+	// closure of this peer can be missed; admitSession reconciles it
+	id := strconv.FormatInt(time.Now().UnixNano(), 36)
+	peer := &whipPeer{}
+	prod.Listen(func(msg any) {
+		if state, ok := msg.(pion.PeerConnectionState); ok && state == pion.PeerConnectionStateClosed {
+			peer.closePeer(stream, prod, id)
+		}
+	})
+
 	if err = prod.SetOffer(string(offer)); err != nil {
 		log.Warn().Err(err).Caller().Send()
+		_ = prod.Close()
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -248,27 +280,14 @@ func inputWebRTC(w http.ResponseWriter, r *http.Request) {
 	answer, err := prod.GetCompleteAnswer(GetCandidates(), FilterCandidate)
 	if err != nil {
 		log.Warn().Err(err).Caller().Send()
+		_ = prod.Close()
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
 	log.Trace().Msgf("[webrtc] WHIP answer\n%s", answer)
 
-	id := strconv.FormatInt(time.Now().UnixNano(), 36)
-
-	if err = admitSession(stream, prod, id, func() {
-		prod.Listen(func(msg any) {
-			switch msg := msg.(type) {
-			case pion.PeerConnectionState:
-				if msg == pion.PeerConnectionStateClosed {
-					// session first: admitSession's check and this callback agree on
-					// the order (take, then remove), so no dead producer can stay
-					takeSession(id)
-					stream.RemoveProducer(prod)
-				}
-			}
-		})
-	}); err != nil {
+	if err = admitSession(stream, prod, id, peer); err != nil {
 		_ = prod.Close()
 		status := streams.PublisherStatus(err)
 		if errors.Is(err, errPeerClosed) {

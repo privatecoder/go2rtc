@@ -19,13 +19,11 @@ func (s *Stream) Play(urlOrProd any) error {
 	s.mu.Unlock()
 	defer s.plays.Add(-1)
 
-	s.mu.Lock()
-	for _, producer := range s.producers {
-		if producer.state == stateInternal && producer.conn != nil {
-			_ = producer.conn.Stop()
+	for _, producer := range s.producerList() {
+		if st, conn := producer.snapshot(); st == stateInternal && conn != nil {
+			_ = conn.Stop()
 		}
 	}
-	s.mu.Unlock()
 
 	var source string
 	var src core.Producer
@@ -39,12 +37,15 @@ func (s *Stream) Play(urlOrProd any) error {
 		src = urlOrProd.(core.Producer)
 	}
 
-	for _, producer := range s.producers {
-		if producer.conn == nil {
+	producers := s.producerList()
+
+	for _, producer := range producers {
+		conn := producer.currentConn()
+		if conn == nil {
 			continue
 		}
 
-		cons, ok := producer.conn.(core.Consumer)
+		cons, ok := conn.(core.Consumer)
 		if !ok {
 			continue
 		}
@@ -72,9 +73,9 @@ func (s *Stream) Play(urlOrProd any) error {
 		return nil
 	}
 
-	for _, producer := range s.producers {
+	for _, producer := range producers {
 		// start new client
-		dst, err := GetProducer(producer.url)
+		dst, err := GetProducer(producer.URL())
 		if err != nil {
 			continue
 		}

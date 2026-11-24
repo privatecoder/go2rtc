@@ -52,10 +52,10 @@ func (c *Consumer) AddTrack(media *core.Media, codec *core.Codec, track *core.Re
 
 	switch track.Codec.Name {
 	case core.CodecH264:
-		pid := c.muxer.AddTrack(StreamTypeH264)
+		payload := c.muxer.newPayloader(StreamTypeH264)
 
 		sender.Handler = func(pkt *rtp.Packet) {
-			b := c.muxer.GetPayload(pid, pkt.Timestamp, pkt.Payload)
+			b := payload(pkt.Timestamp, pkt.Payload)
 			if n, err := c.wr.Write(b); err == nil {
 				c.Send += n
 			}
@@ -68,10 +68,10 @@ func (c *Consumer) AddTrack(media *core.Media, codec *core.Codec, track *core.Re
 		}
 
 	case core.CodecH265:
-		pid := c.muxer.AddTrack(StreamTypeH265)
+		payload := c.muxer.newPayloader(StreamTypeH265)
 
 		sender.Handler = func(pkt *rtp.Packet) {
-			b := c.muxer.GetPayload(pid, pkt.Timestamp, pkt.Payload)
+			b := payload(pkt.Timestamp, pkt.Payload)
 			if n, err := c.wr.Write(b); err == nil {
 				c.Send += n
 			}
@@ -82,14 +82,14 @@ func (c *Consumer) AddTrack(media *core.Media, codec *core.Codec, track *core.Re
 		}
 
 	case core.CodecAAC:
-		pid := c.muxer.AddTrack(StreamTypeAAC)
+		payload := c.muxer.newPayloader(StreamTypeAAC)
 
 		// convert timestamp to 90000Hz clock
 		dt := 90000 / float64(track.Codec.ClockRate)
 
 		sender.Handler = func(pkt *rtp.Packet) {
 			pts := uint32(float64(pkt.Timestamp) * dt)
-			b := c.muxer.GetPayload(pid, pts, pkt.Payload)
+			b := payload(pts, pkt.Payload)
 			if n, err := c.wr.Write(b); err == nil {
 				c.Send += n
 			}
@@ -105,6 +105,12 @@ func (c *Consumer) AddTrack(media *core.Media, codec *core.Codec, track *core.Re
 	sender.HandleRTP(track)
 	c.Senders = append(c.Senders, sender)
 	return nil
+}
+
+func (c *Consumer) RollbackStagedTrack() bool {
+	c.RollbackLastSender()
+	delete(c.muxer.pes, pes0PID+uint16(len(c.muxer.pes)-1))
+	return true
 }
 
 func (c *Consumer) WriteTo(wr io.Writer) (int64, error) {

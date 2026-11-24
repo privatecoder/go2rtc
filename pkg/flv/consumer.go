@@ -85,6 +85,12 @@ func (c *Consumer) AddTrack(media *core.Media, codec *core.Codec, track *core.Re
 	return nil
 }
 
+func (c *Consumer) RollbackStagedTrack() bool {
+	c.RollbackLastSender()
+	c.muxer.codecs = c.muxer.codecs[:len(c.muxer.codecs)-1]
+	return true
+}
+
 func (c *Consumer) WriteTo(wr io.Writer) (int64, error) {
 	b := c.muxer.GetInit()
 	if _, err := wr.Write(b); err != nil {
