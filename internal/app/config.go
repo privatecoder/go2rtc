@@ -19,6 +19,19 @@ func LoadConfig(v any) {
 	}
 }
 
+// LoadConfigChecked is LoadConfig with the same ordered config layers, but it
+// returns the first decode error instead of logging it and continuing. Modules
+// whose settings are security relevant (an allowlist, a listener) use it to fail
+// closed; LoadConfig keeps its warn-and-continue behavior for existing modules.
+func LoadConfigChecked(v any) error {
+	for _, data := range configs {
+		if err := yaml.Unmarshal(data, v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 var configMu sync.Mutex
 
 func PatchConfig(path []string, value any) error {
