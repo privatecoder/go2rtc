@@ -256,9 +256,15 @@ func TestFormatChangeEndsStart(t *testing.T) {
 		_, err = p.handle(&Media{Kind: KindIframe, Codec: "H264", Data: annexB(append([][]byte{changed}, nals[1:]...)...)})
 		require.ErrorIs(t, err, ErrFormatChanged)
 
-		// and a new PPS
+		// Corrupting the PPS tail makes the picture unresolved.
 		changed = append([]byte(nil), nals[1]...)
 		changed[len(changed)-1] ^= 0x55
+		useful, err = p.handle(&Media{Kind: KindIframe, Codec: "H264", Data: annexB(append([][]byte{nals[0], changed}, nals[2:]...)...)})
+		require.NoError(t, err)
+		require.False(t, useful)
+
+		// A complete replacement for the same advertised PPS triggers reconnect.
+		changed = makeTestPPS(0, 0, true, nil)
 		_, err = p.handle(&Media{Kind: KindIframe, Codec: "H264", Data: annexB(append([][]byte{nals[0], changed}, nals[2:]...)...)})
 		require.ErrorIs(t, err, ErrFormatChanged)
 	})

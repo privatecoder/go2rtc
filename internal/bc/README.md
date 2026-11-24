@@ -31,6 +31,8 @@ URL-encode special characters in the password, for example `@` as `%40`.
 | `discovery`  | `local`, `remote`, `map`, `relay` (default) | UID sources only: how far to go, each level also tries the previous ones (see below)                   |
 | `addr`       | IP address                              | UID sources only: the camera's IP if known, the LAN query goes straight to it instead of broadcasting      |
 | `region`     | e.g. `Europe (Germany)`                 | UID sources only: ask a single Reolink lookup server, all are asked by default                             |
+| `local_ip`   | IPv4 address                            | UID sources only: the address reported to Reolink's register server, default the local IPv4 the system routes towards it |
+| `broadcast`  | IPv4 addresses, comma separated         | UID sources only: where the LAN query goes (ports 2015 and 2018) instead of every interface's broadcast address |
 
 A host that is 10 or more capital letters and digits without a port is a UID, anything else is an address.
 
@@ -198,14 +200,31 @@ UID: Reolink limits rapid reconnects per camera, so the source does not retry fa
 delay returns at once with `waiting for P2P cooldown, retry in Ns` and does not extend it. The transport reports its real receive rate
 to the camera in every acknowledgement, which is what lets the camera send its full bitrate over UDP.
 
+A refused login (wrong username or password) leaves the camera alone for 15 s, then 30 s, 1, 2 and at most 5 minutes after each
+further refusal: Reolink locks the account for a while after a few wrong passwords, which also locks out the app. Meanwhile a connection
+attempt returns `the camera refused the login N time(s) ... retry in Ns` without contacting the camera. A successful login clears it,
+and changed credentials in the config are tried at once. Timeouts and lost connections do not count. Until credentials have logged in
+once (or after a refusal), the streams and PTZ of one camera try them one at a time, so starting main and sub together with a wrong
+password costs one refusal, not one per stream.
+
+A stream whose video goes on while its audio stops for 15 s reconnects once (recorders would otherwise keep recording silence). If the
+audio stops again within 10 minutes, the source logs it and keeps the video running without audio instead of reconnecting again.
+
 ## Notes and known limitations
 
 - Video H264 and H265; audio AAC is passed through, ADPCM from the camera is converted to PCMA 8000.
 - The first keyframe must carry the SPS/PPS (and VPS for H265); a camera that sends them only in separate packets is not recognized.
+- For H264 streams with several parameter sets, the first keyframe's first slice selects the SPS and PPS advertised in SDP and MP4.
+  Every keyframe carries the active SPS and all validated PPSs for that SPS, including ones unused for several keyframes.
+  An unreadable replacement invalidates its PPS ID until the camera supplies a valid definition. A P frame that uses a PPS missing
+  from the last keyframe holds video back until a good keyframe. The source drops pictures whose sets cannot be resolved.
+  A changed active SPS, a changed advertised PPS, or a keyframe that resolves to another SPS triggers a reconnect.
 - If the camera changes codec, resolution or audio format while streaming, the source reconnects and probes again.
 - Slow consumers never block the connection: frames are dropped and video resumes at the next keyframe.
 - The RTP timeline continues across reconnects of the source. Like for every other source, go2rtc re-times G.711 audio for WebRTC with its
   own repacker that starts every consumer at zero.
+- The camera's model, firmware and hardware version (msg 80) are logged once per camera and shown as `device` in `/api/streams`;
+  cameras that do not answer it just have none. On an NVR channel it may describe the recorder rather than the camera.
 - Log levels: discovery steps are `debug`, the chosen path and the login (with camera type and resolution) are `info`, drops, retries,
   format changes and errors are `warn`; every line starts with the UID or host.
 - Not supported: motion events, SD card playback, PTZ calibration, focus, patrols and other camera settings. PTZ is available through
@@ -214,7 +233,9 @@ to the camera in every acknowledgement, which is what lets the camera send its f
 ## Troubleshooting
 
 - `login failed, check username and password` - wrong credentials, or a camera user that is refused over Baichuan (try `admin`).
-  Several failed logins in a row can lock the account for a while.
+  Several failed logins in a row can lock the account for a while, so retries back off (see "Reconnects and cooldown").
+- UID camera found by Reolink's servers but never over the LAN on a host with several networks (Docker host network, VMs, VPN):
+  set `broadcast=` to the camera network's broadcast address and, if registration reports the wrong address, `local_ip=`.
 - `dial tcp ...:9000: i/o timeout` - the camera is not reachable on port 9000 (offline, wrong IP, the port disabled, or a firewall).
 - Stuttering playback with a clean log: check the link between go2rtc and the viewer. To measure the camera side, record from go2rtc
   on its own host and compare the recorded duration with the wall clock (`timeout 30 ffmpeg -i rtsp://127.0.0.1:8554/<stream> -c copy

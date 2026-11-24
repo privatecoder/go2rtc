@@ -1,11 +1,14 @@
 package h264
 
-import "encoding/binary"
+import (
+	"bytes"
+	"encoding/binary"
+)
 
 // Payloader payloads H264 packets
 type Payloader struct {
-	IsAVC     bool
-	stapANalu []byte
+	IsAVC       bool
+	pendingSets [][]byte
 }
 
 const (
@@ -93,98 +96,76 @@ func (p *Payloader) Payload(mtu uint16, payload []byte) [][]byte {
 			return
 		}
 
-		naluType := nalu[0] & naluTypeBitmask
-		naluRefIdc := nalu[0] & naluRefIdcBitmask
-
-		switch naluType {
+		switch nalu[0] & naluTypeBitmask {
 		case audNALUType, fillerNALUType:
 			return
 		case spsNALUType, ppsNALUType:
-			if p.stapANalu == nil {
-				p.stapANalu = []byte{outputStapAHeader}
-			}
-			p.stapANalu = append(p.stapANalu, byte(len(nalu)>>8), byte(len(nalu)))
-			p.stapANalu = append(p.stapANalu, nalu...)
+			// Parameter sets may arrive in an earlier Payload call. Own their bytes.
+			p.pendingSets = append(p.pendingSets, bytes.Clone(nalu))
 			return
 		}
 
-		if p.stapANalu != nil {
-			// Pack current NALU with SPS and PPS as STAP-A
-			// Supports multiple PPS in a row
-			if len(p.stapANalu) <= int(mtu) {
-				payloads = append(payloads, p.stapANalu)
-			}
-			p.stapANalu = nil
+		if len(p.pendingSets) != 0 {
+			payloads = p.flushSets(payloads, int(mtu))
 		}
-
-		// Single NALU
-		if len(nalu) <= int(mtu) {
-			out := make([]byte, len(nalu))
-			copy(out, nalu)
-			payloads = append(payloads, out)
-			return
-		}
-
-		// FU-A
-		maxFragmentSize := int(mtu) - fuaHeaderSize
-
-		// The FU payload consists of fragments of the payload of the fragmented
-		// NAL unit so that if the fragmentation unit payloads of consecutive
-		// FUs are sequentially concatenated, the payload of the fragmented NAL
-		// unit can be reconstructed.  The NAL unit type octet of the fragmented
-		// NAL unit is not included as such in the fragmentation unit payload,
-		// 	but rather the information of the NAL unit type octet of the
-		// fragmented NAL unit is conveyed in the F and NRI fields of the FU
-		// indicator octet of the fragmentation unit and in the type field of
-		// the FU header.  An FU payload MAY have any number of octets and MAY
-		// be empty.
-
-		naluData := nalu
-		// According to the RFC, the first octet is skipped due to redundant information
-		naluDataIndex := 1
-		naluDataLength := len(nalu) - naluDataIndex
-		naluDataRemaining := naluDataLength
-
-		if min(maxFragmentSize, naluDataRemaining) <= 0 {
-			return
-		}
-
-		for naluDataRemaining > 0 {
-			currentFragmentSize := min(maxFragmentSize, naluDataRemaining)
-			out := make([]byte, fuaHeaderSize+currentFragmentSize)
-
-			// +---------------+
-			// |0|1|2|3|4|5|6|7|
-			// +-+-+-+-+-+-+-+-+
-			// |F|NRI|  Type   |
-			// +---------------+
-			out[0] = fuaNALUType
-			out[0] |= naluRefIdc
-
-			// +---------------+
-			// |0|1|2|3|4|5|6|7|
-			// +-+-+-+-+-+-+-+-+
-			// |S|E|R|  Type   |
-			// +---------------+
-
-			out[1] = naluType
-			if naluDataRemaining == naluDataLength {
-				// Set start bit
-				out[1] |= 1 << 7
-			} else if naluDataRemaining-currentFragmentSize == 0 {
-				// Set end bit
-				out[1] |= 1 << 6
-			}
-
-			copy(out[fuaHeaderSize:], naluData[naluDataIndex:naluDataIndex+currentFragmentSize])
-			payloads = append(payloads, out)
-
-			naluDataRemaining -= currentFragmentSize
-			naluDataIndex += currentFragmentSize
-		}
+		payloads = appendNALPayload(payloads, int(mtu), nalu)
 	})
-
 	return payloads
+}
+
+// Aggregate when all lengths and data fit a single STAP-A packet. Otherwise
+// each set goes through the same single-NAL / FU-A path as the following slice.
+func (p *Payloader) flushSets(out [][]byte, mtu int) [][]byte {
+	size := 1
+	for _, set := range p.pendingSets {
+		if len(set) > mtu-size-2 {
+			size = mtu + 1
+			break
+		}
+		size += 2 + len(set)
+	}
+	if size <= mtu {
+		stap := make([]byte, 1, size)
+		stap[0] = outputStapAHeader
+		for _, set := range p.pendingSets {
+			stap = binary.BigEndian.AppendUint16(stap, uint16(len(set)))
+			stap = append(stap, set...)
+		}
+		out = append(out, stap)
+	} else {
+		for _, set := range p.pendingSets {
+			out = appendNALPayload(out, mtu, set)
+		}
+	}
+	clear(p.pendingSets)
+	p.pendingSets = p.pendingSets[:0]
+	return out
+}
+
+func appendNALPayload(out [][]byte, mtu int, nal []byte) [][]byte {
+	if len(nal) <= mtu {
+		return append(out, bytes.Clone(nal))
+	}
+	capacity := mtu - fuaHeaderSize
+	if capacity <= 0 {
+		return out
+	}
+	for start := 1; start < len(nal); {
+		end := start + min(capacity, len(nal)-start)
+		frag := make([]byte, fuaHeaderSize+end-start)
+		frag[0] = nal[0]&naluRefIdcBitmask | fuaNALUType
+		frag[1] = nal[0] & naluTypeBitmask
+		if start == 1 {
+			frag[1] |= 0x80
+		}
+		if end == len(nal) {
+			frag[1] |= 0x40
+		}
+		copy(frag[fuaHeaderSize:], nal[start:end])
+		out = append(out, frag)
+		start = end
+	}
+	return out
 }
 
 func min(a, b int) int {

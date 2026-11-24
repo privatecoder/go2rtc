@@ -17,6 +17,14 @@ const (
 	fakeNonce = "9E6D1FCB9E69846D"
 )
 
+type versionMode int
+
+const (
+	versionAnswer versionMode = iota
+	versionReject
+	versionIgnore
+)
+
 type pingMode int
 
 const (
@@ -63,6 +71,14 @@ type fakeCamera struct {
 	started  chan struct{}
 
 	// PTZ: a camera without PTZ has ptzType 0 and refuses msg 294
+	version      versionMode
+	versionDelay time.Duration
+	versions     int // version queries received
+	versionReqs  []Message
+
+	loginDelay time.Duration // before answering the modern login
+	refused    int           // modern logins refused
+
 	noPTZ   bool
 	zoomMax uint32 // 33 if 0
 	zoomCur uint32
@@ -236,7 +252,16 @@ func (f *fakeCamera) serveConn(conn io.ReadWriteCloser) {
 			}
 
 			u := m.Body.LoginUser
+			f.mu.Lock()
+			delay := f.loginDelay
+			f.mu.Unlock()
+			if delay > 0 {
+				time.Sleep(delay)
+			}
 			if u.UserName != ModernHash(fakeUser+fakeNonce) || u.Password != ModernHash(fakePass+fakeNonce) {
+				f.mu.Lock()
+				f.refused++
+				f.mu.Unlock()
 				f.write(reply(m, 400))
 				continue
 			}
@@ -335,6 +360,26 @@ func (f *fakeCamera) serveConn(conn io.ReadWriteCloser) {
 				code = 200
 			}
 			f.write(reply(m, code))
+
+		case MsgVersion:
+			f.mu.Lock()
+			f.versions++
+			f.versionReqs = append(f.versionReqs, *m)
+			mode, vdelay := f.version, f.versionDelay
+			f.mu.Unlock()
+			if vdelay > 0 {
+				time.Sleep(vdelay)
+			}
+			switch mode {
+			case versionAnswer:
+				r := reply(m, 200)
+				r.Body = &Body{VersionInfo: &VersionInfo{
+					Name: "Fake", Model: "RLC-TEST", FirmwareVersion: "v3.0.0.1_23010100", HardwareVersion: "IPC_TEST",
+				}}
+				f.write(r)
+			case versionReject:
+				f.write(reply(m, 400))
+			}
 
 		case MsgPTZControl, MsgPTZPreset, MsgGetPTZPreset, MsgGetSupport, MsgGetZoomFocus, MsgSetZoomFocus:
 			f.servePTZ(m)

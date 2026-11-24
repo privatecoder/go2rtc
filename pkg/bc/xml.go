@@ -24,6 +24,7 @@ type Body struct {
 	TalkConfig  *TalkConfig  `xml:"TalkConfig,omitempty"`
 	TalkAbility *TalkAbility `xml:"TalkAbility,omitempty"`
 	LinkType    *LinkType    `xml:"LinkType,omitempty"`
+	VersionInfo *VersionInfo `xml:"VersionInfo,omitempty"`
 
 	PtzControl     *PtzControl     `xml:"PtzControl,omitempty"`
 	PtzPreset      *PtzPreset      `xml:"PtzPreset,omitempty"`

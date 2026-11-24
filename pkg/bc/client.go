@@ -113,6 +113,9 @@ type Config struct {
 
 	// Name prefixes every log message (the UID or host of the camera).
 	Name string
+	// camera identifies the camera (UID, or host and non-default port) for the
+	// login guard, set by Dial; Name is used if empty
+	camera string
 	// Log receives the diagnostics, default is the package level Log.
 	Log Logger
 }

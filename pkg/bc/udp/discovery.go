@@ -65,7 +65,7 @@ type Options struct {
 
 	LookupHosts  []string         // host:port of the lookup servers, p2p*.reolink.com:9999
 	Broadcasts   []netip.AddrPort // where the LAN query goes, interface broadcasts on 2015 and 2018
-	LocalIP      netip.Addr       // reported to the register server, the first non-loopback IPv4
+	LocalIP      netip.Addr       // reported to the register server, else the IPv4 routed towards it
 	ReplyTimeout time.Duration    // each request, 15 s
 	ResendWait   time.Duration    // requests are repeated, 500 ms
 	MapTimeout   time.Duration    // the relay method waits this long for the punch, 3 s
@@ -683,7 +683,7 @@ func (s *session) lookup(ctx context.Context, uid string, server netip.AddrPort)
 func (s *session) registerAddress(ctx context.Context, uid string, lk lookupInfo) (*regResult, error) {
 	ip := s.o.LocalIP
 	if !ip.IsValid() {
-		ip = localIPv4()
+		ip = localIPv4Toward(lk.reg)
 	}
 	rev := int32(3)
 	msg := &Discovery{XML: &C2rC{
@@ -1080,6 +1080,26 @@ func (s *session) relayAssisted(ctx context.Context, reg *regResult) (*found, er
 }
 
 // --- addresses
+
+// localIPv4Toward is the local IPv4 the system routes dst through: a connected
+// UDP socket picks the outgoing interface without sending anything. On a host
+// with several interfaces (docker0, virbr0, a VPN) the first interface is often
+// not the one that reaches the register server. If the route lookup fails, the
+// first non-loopback IPv4 is used, as before.
+func localIPv4Toward(dst netip.AddrPort) netip.Addr {
+	if dst.IsValid() && dst.Addr().Is4() {
+		if c, err := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(dst)); err == nil {
+			la, _ := c.LocalAddr().(*net.UDPAddr)
+			_ = c.Close()
+			if la != nil {
+				if ip, ok := netip.AddrFromSlice(la.IP.To4()); ok && !ip.IsUnspecified() && !ip.IsLoopback() {
+					return ip
+				}
+			}
+		}
+	}
+	return localIPv4()
+}
 
 func localIPv4() netip.Addr {
 	addrs, _ := net.InterfaceAddrs()
