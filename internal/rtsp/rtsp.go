@@ -247,7 +247,10 @@ func tcpHandler(conn *rtsp.Conn) {
 
 			log.Debug().Str("stream", name).Msg("[rtsp] new producer")
 
-			stream.AddProducer(conn)
+			if err := stream.AddProducer(conn); err != nil {
+				log.Warn().Err(err).Str("stream", name).Msg("[rtsp] producer rejected")
+				return
+			}
 
 			closer = func() {
 				stream.RemoveProducer(conn)

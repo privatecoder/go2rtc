@@ -112,7 +112,9 @@ func tcpHandle(netConn net.Conn) error {
 			return err
 		}
 
-		stream.AddProducer(prod)
+		if err = stream.AddProducer(prod); err != nil {
+			return err
+		}
 
 		defer stream.RemoveProducer(prod)
 
@@ -189,7 +191,10 @@ func inputFLV(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	stream.AddProducer(client)
+	if err = stream.AddProducer(client); err != nil {
+		http.Error(w, err.Error(), streams.PublisherStatus(err))
+		return
+	}
 
 	if err = client.Start(); err != nil && err != io.EOF {
 		log.Warn().Err(err).Caller().Send()

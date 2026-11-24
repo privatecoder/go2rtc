@@ -1,6 +1,7 @@
 package streams
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/AlexxIT/go2rtc/internal/api"
@@ -11,6 +12,10 @@ import (
 )
 
 func apiStreams(w http.ResponseWriter, r *http.Request) {
+	if !ready.Load() {
+		http.Error(w, ErrNotReady.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	w = creds.SecretResponse(w)
 
 	query := r.URL.Query()
@@ -53,7 +58,7 @@ func apiStreams(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if _, err := New(name, query["src"]...); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			http.Error(w, err.Error(), errStatus(err, http.StatusBadRequest))
 			return
 		}
 
@@ -70,7 +75,7 @@ func apiStreams(w http.ResponseWriter, r *http.Request) {
 
 		// support {input} templates: https://github.com/AlexxIT/go2rtc#module-hass
 		if _, err := Patch(name, src); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			http.Error(w, err.Error(), errStatus(err, http.StatusBadRequest))
 		}
 
 	case "POST":
@@ -80,7 +85,7 @@ func apiStreams(w http.ResponseWriter, r *http.Request) {
 				if err := Validate(src); err != nil {
 					http.Error(w, err.Error(), http.StatusBadRequest)
 				} else if err = stream.Play(src); err != nil {
-					http.Error(w, err.Error(), http.StatusInternalServerError)
+					http.Error(w, err.Error(), errStatus(err, http.StatusInternalServerError))
 				} else {
 					api.ResponseJSON(w, stream)
 				}
@@ -98,13 +103,27 @@ func apiStreams(w http.ResponseWriter, r *http.Request) {
 		}
 
 	case "DELETE":
-		delete(streams, src)
+		if err := Delete(src); err != nil {
+			http.Error(w, err.Error(), errStatus(err, http.StatusBadRequest))
+			return
+		}
 
 		if err := app.PatchConfig([]string{"streams", src}, nil); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		}
 	}
 }
+
+// errStatus maps ErrProtected to 409 Conflict, everything else to the default.
+func errStatus(err error, def int) int {
+	if errors.Is(err, ErrProtected) {
+		return http.StatusConflict
+	}
+	return def
+}
+
+// PublisherStatus is the HTTP status for a failed publisher registration.
+func PublisherStatus(err error) int { return errStatus(err, http.StatusInternalServerError) }
 
 func apiStreamsDOT(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()

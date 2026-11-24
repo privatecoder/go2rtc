@@ -213,7 +213,11 @@ func asyncHandler(tr *ws.Transport, msg *ws.Message) (err error) {
 			return err
 		}
 	case core.ModePassiveProducer:
-		stream.AddProducer(conn)
+		if err = stream.AddProducer(conn); err != nil {
+			log.Debug().Err(err).Msg("[webrtc] add producer")
+			_ = conn.Close()
+			return err
+		}
 	}
 
 	// 3. Exchange SDP without waiting all candidates
@@ -285,7 +289,11 @@ func ExchangeSDP(stream *streams.Stream, offer, desc, userAgent string) (answer 
 	} else {
 		conn.Mode = core.ModePassiveProducer
 
-		stream.AddProducer(conn)
+		if err = stream.AddProducer(conn); err != nil {
+			log.Warn().Err(err).Caller().Send()
+			_ = conn.Close()
+			return
+		}
 	}
 
 	answer, err = conn.GetCompleteAnswer(GetCandidates(), FilterCandidate)

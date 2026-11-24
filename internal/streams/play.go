@@ -8,6 +8,17 @@ import (
 )
 
 func (s *Stream) Play(urlOrProd any) error {
+	// register the operation atomically with the protection check: Protect
+	// cannot slip in between and then see a Play that later dials
+	s.mu.Lock()
+	if s.Protected() {
+		s.mu.Unlock()
+		return ErrProtected
+	}
+	s.plays.Add(1)
+	s.mu.Unlock()
+	defer s.plays.Add(-1)
+
 	s.mu.Lock()
 	for _, producer := range s.producers {
 		if producer.state == stateInternal && producer.conn != nil {
@@ -49,7 +60,9 @@ func (s *Stream) Play(urlOrProd any) error {
 			continue
 		}
 
-		s.AddInternalProducer(src)
+		if err := s.AddInternalProducer(src); err != nil {
+			return err
+		}
 
 		go func() {
 			_ = src.Start()
@@ -85,7 +98,10 @@ func (s *Stream) Play(urlOrProd any) error {
 			continue
 		}
 
-		s.AddInternalProducer(src)
+		if err = s.AddInternalProducer(src); err != nil {
+			_ = dst.Stop()
+			return err
+		}
 		s.AddInternalConsumer(cons)
 
 		go func() {
@@ -108,11 +124,15 @@ func (s *Stream) Play(urlOrProd any) error {
 	return errors.New("can't find consumer")
 }
 
-func (s *Stream) AddInternalProducer(conn core.Producer) {
+func (s *Stream) AddInternalProducer(conn core.Producer) error {
 	producer := &Producer{conn: conn, state: stateInternal, url: "internal"}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Protected() {
+		return ErrProtected
+	}
 	s.producers = append(s.producers, producer)
-	s.mu.Unlock()
+	return nil
 }
 
 func (s *Stream) AddInternalConsumer(conn core.Consumer) {

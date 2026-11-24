@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/internal/api"
@@ -22,9 +23,7 @@ func Init() {
 
 	log = app.GetLogger("streams")
 
-	for name, item := range cfg.Streams {
-		streams[name] = NewStream(item)
-	}
+	load(cfg.Streams)
 
 	api.HandleFunc("api/streams", apiStreams)
 	api.HandleFunc("api/streams.dot", apiStreamsDOT)
@@ -50,7 +49,60 @@ func Init() {
 	})
 }
 
+// load creates the configured streams, then runs the OnLoaded hooks, and only
+// then opens the registry-mutating API: nothing can change a configured stream
+// between its creation and the hooks (the livehls protection).
+func load(cfg map[string]any) {
+	streamsMu.Lock()
+	for name, item := range cfg {
+		streams[name] = NewStream(item)
+	}
+	streamsMu.Unlock()
+
+	hooksMu.Lock()
+	hooks := loadedHooks
+	loaded = true
+	hooksMu.Unlock()
+	for _, hook := range hooks {
+		hook()
+	}
+	ready.Store(true)
+}
+
+var (
+	hooksMu     sync.Mutex
+	loadedHooks []func()
+	loaded      bool
+	// ready is set once the configured streams exist and every hook ran; until
+	// then the registry-mutating API answers 503
+	ready atomic.Bool
+)
+
+// OnLoaded registers a function that runs after the configured streams were
+// created and before the streams API can serve a request. A hook registered
+// after that point runs immediately.
+func OnLoaded(hook func()) {
+	hooksMu.Lock()
+	if !loaded {
+		loadedHooks = append(loadedHooks, hook)
+		hooksMu.Unlock()
+		return
+	}
+	hooksMu.Unlock()
+	hook()
+}
+
+// ErrNotReady is the API answer (503) while the streams are still loading.
+var ErrNotReady = errors.New("streams: not ready")
+
 func New(name string, sources ...string) (*Stream, error) {
+	streamsMu.Lock()
+	protected := protectedNameLocked(name)
+	streamsMu.Unlock()
+	if protected {
+		return nil, ErrProtected
+	}
+
 	for _, source := range sources {
 		if !HasProducer(source) {
 			return nil, errors.New("streams: source not supported")
@@ -64,8 +116,12 @@ func New(name string, sources ...string) (*Stream, error) {
 	stream := NewStream(sources)
 
 	streamsMu.Lock()
+	defer streamsMu.Unlock()
+	// checked again under the lock that makes the replacement
+	if protectedNameLocked(name) {
+		return nil, ErrProtected
+	}
 	streams[name] = stream
-	streamsMu.Unlock()
 
 	return stream, nil
 }
@@ -79,6 +135,10 @@ func Patch(name string, source string) (*Stream, error) {
 		rtspName := u.Path[1:]
 		if stream, ok := streams[rtspName]; ok {
 			if streams[name] != stream {
+				// a protected stream neither gets another name nor loses one
+				if stream.Protected() || protectedNameLocked(name) {
+					return nil, ErrProtected
+				}
 				// link (alias) streams[name] to streams[rtspName]
 				streams[name] = stream
 			}
@@ -88,6 +148,9 @@ func Patch(name string, source string) (*Stream, error) {
 
 	if stream, ok := streams[source]; ok {
 		if name != source {
+			if streams[name] != stream && (stream.Protected() || protectedNameLocked(name)) {
+				return nil, ErrProtected
+			}
 			// link (alias) streams[name] to streams[source]
 			streams[name] = stream
 		}
@@ -105,7 +168,9 @@ func Patch(name string, source string) (*Stream, error) {
 
 	// check an existing stream with this name
 	if stream, ok := streams[name]; ok {
-		stream.SetSource(source)
+		if err := stream.SetSource(source); err != nil {
+			return nil, err
+		}
 		return stream, nil
 	}
 
@@ -149,10 +214,16 @@ func Get(name string) *Stream {
 	return streams[name]
 }
 
-func Delete(name string) {
+// Delete removes a name from the registry; a name that resolves to a protected
+// stream is refused with ErrProtected.
+func Delete(name string) error {
 	streamsMu.Lock()
 	defer streamsMu.Unlock()
+	if protectedNameLocked(name) {
+		return ErrProtected
+	}
 	delete(streams, name)
+	return nil
 }
 
 func GetAllNames() []string {

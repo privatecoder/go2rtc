@@ -13,6 +13,9 @@ type Stream struct {
 	consumers []core.Consumer
 	mu        sync.Mutex
 	pending   atomic.Int32
+
+	protected atomic.Int32 // number of holds, see protect.go
+	plays     atomic.Int32 // Play calls in flight (Protect refuses while any exists)
 }
 
 func NewStream(source any) *Stream {
@@ -55,10 +58,14 @@ func (s *Stream) Sources() []string {
 	return sources
 }
 
-func (s *Stream) SetSource(source string) {
+func (s *Stream) SetSource(source string) error {
+	if s.Protected() {
+		return ErrProtected
+	}
 	for _, prod := range s.producers {
 		prod.SetSource(source)
 	}
+	return nil
 }
 
 func (s *Stream) RemoveConsumer(cons core.Consumer) {
@@ -76,11 +83,17 @@ func (s *Stream) RemoveConsumer(cons core.Consumer) {
 	s.stopProducers()
 }
 
-func (s *Stream) AddProducer(prod core.Producer) {
+// AddProducer registers an external publisher. A protected stream refuses it
+// (ErrProtected) before anything is changed.
+func (s *Stream) AddProducer(prod core.Producer) error {
 	producer := &Producer{conn: prod, state: stateExternal, url: "external"}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Protected() {
+		return ErrProtected
+	}
 	s.producers = append(s.producers, producer)
-	s.mu.Unlock()
+	return nil
 }
 
 func (s *Stream) RemoveProducer(prod core.Producer) {

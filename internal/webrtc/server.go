@@ -3,10 +3,12 @@ package webrtc
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/internal/api"
@@ -19,6 +21,45 @@ import (
 const MimeSDP = "application/sdp"
 
 var sessions = map[string]*webrtc.Conn{}
+var sessionsMu sync.Mutex // sessions is written by handlers and by peer-state callbacks
+
+var errPeerClosed = errors.New("webrtc: peer closed during admission")
+
+// admitSession registers the session first, then asks the stream to admit the
+// publisher; the peer's close callback (takeSession + RemoveProducer) and this
+// function agree on a single owner: if the callback took the session meanwhile,
+// the producer that was admitted afterwards is removed again, so neither a dead
+// session entry nor a dead producer stays. afterRegister runs right after the registration and before the admission (the handler
+// installs the peer's close callback there, so a close can never precede the registration).
+func admitSession(stream *streams.Stream, prod *webrtc.Conn, id string, afterRegister func()) error {
+	sessionsMu.Lock()
+	sessions[id] = prod
+	sessionsMu.Unlock()
+	if afterRegister != nil {
+		afterRegister()
+	}
+	if err := stream.AddProducer(prod); err != nil {
+		takeSession(id)
+		return err
+	}
+	sessionsMu.Lock()
+	_, alive := sessions[id]
+	sessionsMu.Unlock()
+	if !alive {
+		stream.RemoveProducer(prod)
+		return errPeerClosed
+	}
+	return nil
+}
+
+// takeSession removes and returns a session: the single owner of its cleanup.
+func takeSession(id string) (*webrtc.Conn, bool) {
+	sessionsMu.Lock()
+	defer sessionsMu.Unlock()
+	conn, ok := sessions[id]
+	delete(sessions, id)
+	return conn, ok
+}
 
 func syncHandler(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
@@ -40,8 +81,7 @@ func syncHandler(w http.ResponseWriter, r *http.Request) {
 
 	case "DELETE":
 		if id := r.URL.Query().Get("id"); id != "" {
-			if conn, ok := sessions[id]; ok {
-				delete(sessions, id)
+			if conn, ok := takeSession(id); ok {
 				_ = conn.Close()
 			} else {
 				http.Error(w, "", http.StatusNotFound)
@@ -171,6 +211,11 @@ func inputWebRTC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if stream.Protected() {
+		http.Error(w, streams.ErrProtected.Error(), http.StatusConflict)
+		return
+	}
+
 	// 1. Get offer
 	offer, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -210,19 +255,28 @@ func inputWebRTC(w http.ResponseWriter, r *http.Request) {
 	log.Trace().Msgf("[webrtc] WHIP answer\n%s", answer)
 
 	id := strconv.FormatInt(time.Now().UnixNano(), 36)
-	sessions[id] = prod
 
-	prod.Listen(func(msg any) {
-		switch msg := msg.(type) {
-		case pion.PeerConnectionState:
-			if msg == pion.PeerConnectionStateClosed {
-				stream.RemoveProducer(prod)
-				delete(sessions, id)
+	if err = admitSession(stream, prod, id, func() {
+		prod.Listen(func(msg any) {
+			switch msg := msg.(type) {
+			case pion.PeerConnectionState:
+				if msg == pion.PeerConnectionStateClosed {
+					// session first: admitSession's check and this callback agree on
+					// the order (take, then remove), so no dead producer can stay
+					takeSession(id)
+					stream.RemoveProducer(prod)
+				}
 			}
+		})
+	}); err != nil {
+		_ = prod.Close()
+		status := streams.PublisherStatus(err)
+		if errors.Is(err, errPeerClosed) {
+			status = http.StatusGone
 		}
-	})
-
-	stream.AddProducer(prod)
+		http.Error(w, err.Error(), status)
+		return
+	}
 
 	w.Header().Set("Content-Type", MimeSDP)
 	w.Header().Set("Location", "webrtc?id="+id)
