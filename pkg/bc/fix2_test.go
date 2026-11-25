@@ -687,9 +687,18 @@ func TestNumAllocationSkipsReserved(t *testing.T) {
 	defer w3.close()
 	require.NotZero(t, w3.num)
 
-	// when the stream ends its binary mode goes with it
+	// when the stream ends its number is retired for a moment (late media
+	// keeps its framing), then its binary mode goes and it is free again
+	setVar(t, &retireGrace, 100*time.Millisecond)
 	require.NoError(t, st.Stop(time.Second))
-	require.False(t, c.codec.isBinary(st.num))
+	require.True(t, c.codec.isBinary(st.num))
+	c.num.Store(uint32(st.num) - 1)
+	w5, err := c.subscribeNew(MsgPing)
+	require.NoError(t, err)
+	require.NotEqual(t, st.num, w5.num, "reused while retired")
+	w5.close()
+	require.Eventually(t, func() bool { return !c.codec.isBinary(st.num) }, time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool { c.mu.Lock(); defer c.mu.Unlock(); return !c.retired[st.num] }, time.Second, 5*time.Millisecond)
 	c.num.Store(uint32(st.num) - 1)
 	w4, err := c.subscribeNew(MsgPing)
 	require.NoError(t, err)

@@ -39,8 +39,13 @@ func audioRun(t *testing.T, source string, d time.Duration, withAudio func() boo
 	errc := make(chan error, 1)
 	go func() { errc <- p.Start() }()
 	stop := make(chan struct{})
-	defer close(stop)
+	feederDone := make(chan struct{})
+	defer func() {
+		close(stop)
+		<-feederDone
+	}()
 	go func() {
+		defer close(feederDone)
 		for {
 			select {
 			case <-stop:
@@ -57,6 +62,9 @@ func audioRun(t *testing.T, source string, d time.Duration, withAudio func() boo
 	case err := <-errc:
 		return err
 	case <-time.After(d):
+		// Join Start before the test restores its timeout variables.
+		_ = p.Stop()
+		<-errc
 		return nil
 	}
 }

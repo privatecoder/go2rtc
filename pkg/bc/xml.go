@@ -77,6 +77,9 @@ type Preview struct {
 	ChannelID  uint8  `xml:"channelId"`
 	Handle     uint32 `xml:"handle"`
 	StreamType string `xml:"streamType,omitempty"` // mainStream | subStream | externStream
+	// PreRec asks the camera to start at a keyframe up to this many seconds
+	// back in its buffer instead of at the live edge (25 at most); start only
+	PreRec uint8 `xml:"preRec,omitempty"`
 }
 
 type TalkConfig struct {

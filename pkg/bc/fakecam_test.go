@@ -54,10 +54,19 @@ type fakeCamera struct {
 	violations    []string
 	configDelay   time.Duration // the answers come late
 	resetDelay    time.Duration
-	ackCode       uint16 // answer to blocks, 200 if 0
+	talkReplies   chan *Message // when set, the test releases config and reset replies
+	ackCode       uint16        // answer to blocks, 200 if 0
 	eventAt       []time.Time
-	stream        []byte // BcMedia bytes sent after a video start
-	repeat        int    // how many times, default 1
+	stream        []byte   // BcMedia bytes sent after a video start
+	streams       [][]byte // multi fake: per connection (by accept count) instead of stream
+	closeAfter    bool     // close the connection once the stream was sent
+	refusePreRec  bool     // answer a preview with preRec with 400
+	silentPreview bool     // never answer a preview
+	lateAfterStop []byte   // media sent on a stream after its stop
+	lateDelay     time.Duration
+	reqs          map[uint16]*Message
+	stopNums      []uint16
+	repeat        int // how many times, default 1
 
 	mu       sync.Mutex
 	conn     io.ReadWriteCloser
@@ -89,7 +98,7 @@ type fakeCamera struct {
 
 	loginCodes []uint16        // response codes of the legacy login requests
 	videoReq   *Message        // the stream start request, media goes out under its msg_num
-	binSent    bool            // the first media message carried the binary-mode extension
+	binSent    map[uint16]bool // the first media message of the msg_num carried the binary-mode extension
 	talkEvents []string        // "ability", "config:422", "config:200", "reset", in order
 	talkConfig []TalkConfig    // every config received
 	talkBlocks []talkBlock     // every msg 202 payload
@@ -150,6 +159,7 @@ func newMultiFake(t *testing.T) *fakeCamera {
 			f.mu.Lock()
 			f.accepts++
 			f.codec = NewCodec(fakePass)
+			f.binSent = nil // binary mode is per connection
 			f.mu.Unlock()
 			f.serveConn(conn)
 			f.mu.Lock()
@@ -210,6 +220,10 @@ func (f *fakeCamera) serveConn(conn io.ReadWriteCloser) {
 	f.conn = conn
 	f.mu.Unlock()
 
+	// Finish this connection's media writes before the multi-camera fixture
+	// installs the transport and codec of the next connection.
+	var media sync.WaitGroup
+	defer media.Wait()
 	rd := NewReader(conn, f.codec)
 	for {
 		m, err := rd.ReadMessage()
@@ -294,11 +308,28 @@ func (f *fakeCamera) serveConn(conn io.ReadWriteCloser) {
 
 		case MsgVideo:
 			f.mu.Lock()
+			if f.reqs == nil {
+				f.reqs = map[uint16]*Message{}
+			}
+			f.reqs[m.MsgNum] = m
+			silent := f.silentPreview
 			f.previews = append(f.previews, *m.Body.Preview)
 			f.types = append(f.types, m.StreamType)
+			refuse := f.refusePreRec && m.Body.Preview.PreRec > 0
 			f.mu.Unlock()
+			if refuse {
+				f.write(reply(m, 400))
+				continue
+			}
+			if silent {
+				continue // no answer, no media: the start times out
+			}
 			f.write(reply(m, 200))
-			go f.sendMedia(m)
+			media.Add(1)
+			go func() {
+				defer media.Done()
+				f.sendMedia(m)
+			}()
 
 		case MsgTalkAbility:
 			f.mu.Lock()
@@ -387,8 +418,21 @@ func (f *fakeCamera) serveConn(conn io.ReadWriteCloser) {
 		case MsgVideoStop:
 			f.mu.Lock()
 			f.stops = append(f.stops, *m.Body.Preview)
+			f.stopNums = append(f.stopNums, m.MsgNum)
+			late, req := f.lateAfterStop, f.reqs[m.MsgNum]
 			f.mu.Unlock()
 			f.write(reply(m, 200))
+			if late != nil && req != nil {
+				f.mu.Lock()
+				d := f.lateDelay
+				f.mu.Unlock()
+				time.Sleep(d)
+				// the camera goes on a little on the stopped stream: plain
+				// continuation messages, no binary extension any more
+				for off := 0; off < len(late); off += 4000 {
+					f.pushTo(req, late[off:min(off+4000, len(late))])
+				}
+			}
 		}
 	}
 }
@@ -398,12 +442,24 @@ func (f *fakeCamera) sendMedia(req *Message) {
 	const chunk = 12345
 	f.mu.Lock()
 	f.videoReq = req
+	stream := f.stream
+	if n := f.accepts - 1; n >= 0 && n < len(f.streams) {
+		stream = f.streams[n]
+	}
+	closeAfter, conn := f.closeAfter, f.conn
 	f.mu.Unlock()
-	f.started <- struct{}{}
+	select {
+	case f.started <- struct{}{}:
+	default:
+	}
 	for i := 0; i < f.repeat; i++ {
-		for off := 0; off < len(f.stream); off += chunk {
-			f.push(f.stream[off:min(off+chunk, len(f.stream))])
+		for off := 0; off < len(stream); off += chunk {
+			f.pushTo(req, stream[off:min(off+chunk, len(stream))])
 		}
+	}
+	if closeAfter {
+		time.Sleep(300 * time.Millisecond) // after a probe that waits for audio
+		_ = conn.Close()                   // the connection breaks off
 	}
 }
 
@@ -411,8 +467,19 @@ func (f *fakeCamera) sendMedia(req *Message) {
 // binary mode in its extension, like the real camera.
 func (f *fakeCamera) push(data []byte) {
 	f.mu.Lock()
-	req, first := f.videoReq, !f.binSent
-	f.binSent = true
+	req := f.videoReq
+	f.mu.Unlock()
+	f.pushTo(req, data)
+}
+
+// pushTo sends media under the msg_num of the stream start req.
+func (f *fakeCamera) pushTo(req *Message, data []byte) {
+	f.mu.Lock()
+	if f.binSent == nil {
+		f.binSent = map[uint16]bool{}
+	}
+	first := !f.binSent[req.MsgNum]
+	f.binSent[req.MsgNum] = true
 	f.mu.Unlock()
 
 	m := reply(req, 200)
@@ -478,6 +545,10 @@ func (f *fakeCamera) sessionEvents() []string {
 
 // later answers after a delay without holding up the camera.
 func (f *fakeCamera) later(d time.Duration, m *Message) {
+	if f.talkReplies != nil {
+		f.talkReplies <- m
+		return
+	}
 	if d == 0 {
 		f.write(m)
 		return

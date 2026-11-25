@@ -39,18 +39,82 @@ func Dial(rawURL string) (core.Producer, error) {
 
 // dial is Dial with a hook to change the discovery options, for tests.
 func dial(rawURL string, tune func(*udp.Options)) (core.Producer, error) {
+	if u, err := url.Parse(rawURL); err == nil && queryFlag(rawURL, "sharedtcp") && isTCPSource(u) {
+		u, cfg, kind, err := parseSource(rawURL)
+		if err != nil {
+			return nil, err
+		}
+		withRefetch(rawURL, &cfg)
+		prod, err := dialShared(rawURL, u, kind, cfg)
+		if err != nil {
+			giveBack(rawURL, cfg)
+			return nil, err
+		}
+		prod.Protocol = "tcp"
+		return prod, nil
+	}
+
 	conn, cfg, kind, protocol, done, err := connect(rawURL, tune)
 	if err != nil {
 		return nil, err
 	}
+	withRefetch(rawURL, &cfg)
 
 	prod, err := NewProducer(conn, cfg, kind, rawURL)
 	done() // NewProducer recorded the login result
 	if err != nil {
+		giveBack(rawURL, cfg)
 		return nil, err
 	}
 	prod.Protocol = protocol
 	return prod, nil
+}
+
+// withRefetch sets up the per stream refetch settings of a source with
+// refetch=1: remember frames, and resume from the camera's buffer after a
+// connection that broke off.
+func withRefetch(rawURL string, cfg *Config) {
+	if !queryFlag(rawURL, "refetch") {
+		return
+	}
+	cfg.refetch = true
+	h := sourceOf(rawURL).handoff.take()
+	if n := preRecord(h); n > 0 {
+		cfg.PreRecord, cfg.resume = n, h
+		cfg.StreamBuffer = refetchBuffer // the buffer bursts in faster than real time
+	}
+}
+
+// giveBack returns an unused handover after a failed dial.
+func giveBack(rawURL string, cfg Config) {
+	if cfg.resume != nil && !cfg.resume.tried.Load() {
+		sourceOf(rawURL).handoff.restore(cfg.resume)
+	}
+}
+
+// parseSource reads the stream, encryption, channel and credentials of a
+// bc:// source.
+func parseSource(rawURL string) (u *url.URL, cfg Config, kind StreamKind, err error) {
+	if u, err = url.Parse(rawURL); err != nil {
+		return nil, cfg, 0, err
+	}
+	query := u.Query()
+
+	kind, ok := ParseStreamKind(query.Get("stream"))
+	if !ok {
+		return nil, cfg, 0, errors.New("bc: unknown stream " + query.Get("stream") + ", use main, sub or extern")
+	}
+	enc, ok := ParseMaxEncryption(query.Get("encryption"))
+	if !ok {
+		return nil, cfg, 0, errors.New("bc: unknown encryption " + query.Get("encryption") + ", use aes, bc or none")
+	}
+	var channel uint8
+	if s := query.Get("channel"); s != "" {
+		channel = core.ParseByte(s)
+	}
+	password, _ := u.User.Password()
+	cfg = Config{Username: u.User.Username(), Password: password, Channel: channel, Encryption: enc, Name: u.Hostname(), camera: hostKey(u)}
+	return u, cfg, kind, nil
 }
 
 // connect parses a bc:// source and opens the transport to the camera (TCP, or
@@ -65,30 +129,12 @@ func connect(rawURL string, tune func(*udp.Options)) (conn io.ReadWriteCloser, c
 		}
 	}()
 
-	u, err := url.Parse(rawURL)
+	u, cfg, kind, err := parseSource(rawURL)
 	if err != nil {
 		return nil, cfg, 0, "", done, err
 	}
-
 	query := u.Query()
 
-	kind, ok := ParseStreamKind(query.Get("stream"))
-	if !ok {
-		return nil, cfg, 0, "", done, errors.New("bc: unknown stream " + query.Get("stream") + ", use main, sub or extern")
-	}
-
-	enc, ok := ParseMaxEncryption(query.Get("encryption"))
-	if !ok {
-		return nil, cfg, 0, "", done, errors.New("bc: unknown encryption " + query.Get("encryption") + ", use aes, bc or none")
-	}
-
-	var channel uint8
-	if s := query.Get("channel"); s != "" {
-		channel = core.ParseByte(s)
-	}
-
-	password, _ := u.User.Password()
-	cfg = Config{Username: u.User.Username(), Password: password, Channel: channel, Encryption: enc, Name: u.Hostname(), camera: hostKey(u)}
 	if done, err = loginAdmit(cfg); err != nil {
 		done = func() {}
 		return nil, cfg, 0, "", done, err
@@ -151,4 +197,17 @@ func parseLocalNet(query url.Values) (local netip.Addr, bcast []netip.AddrPort, 
 		}
 	}
 	return local, bcast, nil
+}
+
+// queryFlag reports whether the URL option name is 1 or true.
+func queryFlag(rawURL, name string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(u.Query().Get(name)) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -64,6 +65,10 @@ var (
 
 func registerClient(key string, c *Client) {
 	registryMu.Lock()
+	if slices.Contains(registry[key], c) {
+		registryMu.Unlock() // a shared connection: registered by its first stream
+		return
+	}
 	registry[key] = append(registry[key], c)
 	close(registryChange)
 	registryChange = make(chan struct{})

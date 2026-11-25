@@ -50,6 +50,8 @@ var (
 // the old format, go2rtc reconnects and probes again.
 var ErrFormatChanged = errors.New("bc: video format changed")
 
+var errAudioFormat = errors.New("bc: audio format changed")
+
 // The RTP timeline of a source comes from the process clock, and what a
 // producer hands out is remembered per source (the URL), so that a replacement
 // producer (go2rtc reconnects and moves the consumers over) continues after the
@@ -68,6 +70,8 @@ type sourceState struct {
 	seq   atomic.Uint32 // last RTP sequence number of the audio packets
 
 	audioStall atomic.Int64 // unix ns of the last reconnect for stalled audio
+
+	handoff refetchSource // refetch: what a producer whose connection failed left
 }
 
 func sourceOf(key string) *sourceState {
@@ -93,6 +97,7 @@ type Producer struct {
 	core.Connection
 
 	client *Client
+	shared *sharedRef // the client is shared with other streams (sharedtcp=1)
 	stream *Stream
 
 	// frames read while probing, delivered first by Start
@@ -120,6 +125,20 @@ type Producer struct {
 	// camera did not tell
 	Device *VersionInfo
 
+	// refetch=1, see refetch.go
+	refetch     bool
+	dry         bool         // handle checks the frame but does not send it
+	endMu       sync.Mutex   // ended and stopping
+	ended       bool         // Start returned
+	stopping    bool         // Stop was called while Start ran: nothing is handed over
+	progress    *handoff     // what is handed over if the connection fails
+	resume      *resumeState // looking for the frame to resume after
+	catch       catchUp      // after it, until the replay is caught up
+	gateKey     bool         // the frame checked without output must not count as the awaited keyframe
+	anchorFirst bool         // the first media forwarded starts the timeline (refetch gave up)
+	anchorUS    uint64       // where it went
+	audioShift  uint64       // µs added to this producer's audio timeline (modular)
+
 	talkCfg  *TalkConfig // nil if the camera has no usable talk
 	hub      *talkHub
 	talkSent atomic.Int64 // bytes of talk blocks sent
@@ -135,6 +154,31 @@ func NewProducer(conn io.ReadWriteCloser, cfg Config, kind StreamKind, source st
 		_ = client.Close()
 		return nil, err
 	}
+	return newProducer(client, nil, remoteOf(conn), cfg, kind, source)
+}
+
+func remoteOf(conn io.ReadWriteCloser) string {
+	if rc, ok := conn.(interface{ RemoteAddr() net.Addr }); ok && rc.RemoteAddr() != nil {
+		return rc.RemoteAddr().String()
+	}
+	return ""
+}
+
+// newProducer starts the stream on a logged in client and probes it. With
+// ref the client is shared with other streams of the camera (sharedtcp=1):
+// the producer then ends only its own stream and drops its reference, the
+// last one closes the connection. On error the producer's part is undone.
+func newProducer(client *Client, ref *sharedRef, remote string, cfg Config, kind StreamKind, source string) (*Producer, error) {
+	undo := func(stream *Stream) {
+		if stream != nil {
+			_ = stream.Stop(0)
+		}
+		if ref != nil {
+			_ = ref.Close()
+		} else {
+			_ = client.Close()
+		}
+	}
 
 	// before the stream, so its frames do not queue up meanwhile; the
 	// version query runs next to the talk probe
@@ -143,34 +187,50 @@ func NewProducer(conn io.ReadWriteCloser, cfg Config, kind StreamKind, source st
 	talkCfg := probeTalk(client)
 	device := version()
 
-	stream, err := client.StartStream(kind)
+	if cfg.resume != nil && cfg.PreRecord > 0 {
+		cfg.resume.tried.Store(true) // used up from here on, also if it fails
+	}
+	stream, err := client.startStream(kind, cfg.PreRecord, cfg.StreamBuffer)
+	if err != nil && cfg.PreRecord > 0 && errors.Is(err, ErrPreviewRefused) {
+		// a camera that does not take the buffer request: live, and no
+		// refetch for this break
+		client.cfg.Log.Infof("refetch: the camera refused the buffered start, going on live")
+		cfg.PreRecord, cfg.resume = 0, nil
+		stream, err = client.startStream(kind, 0, cfg.StreamBuffer)
+	}
 	if err != nil {
-		_ = client.Close()
+		undo(nil)
 		return nil, err
 	}
 
+	var transport io.Closer = client
+	if ref != nil {
+		transport = ref
+	}
 	p := &Producer{
 		Connection: core.Connection{
 			ID:         core.NewID(),
 			FormatName: "bc",
 			Protocol:   "tcp",
 			Source:     source,
-			Transport:  client,
+			RemoteAddr: remote,
+			Transport:  transport,
 		},
 		client:  client,
+		shared:  ref,
 		stream:  stream,
 		talkCfg: talkCfg,
 		Device:  device,
 	}
 	p.hub = &talkHub{p: p}
 	p.src = sourceOf(source)
-	if rc, ok := conn.(interface{ RemoteAddr() net.Addr }); ok && rc.RemoteAddr() != nil {
-		p.RemoteAddr = rc.RemoteAddr().String()
+	p.refetch = cfg.refetch
+	if cfg.resume != nil {
+		p.resume = &resumeState{h: cfg.resume, pre: cfg.PreRecord, started: time.Now()}
 	}
 
 	if err = p.probe(); err != nil {
-		_ = stream.Stop(0)
-		_ = client.Close()
+		undo(stream)
 		return nil, err
 	}
 
@@ -445,13 +505,14 @@ func (p *Producer) probeAudio(m *Media) bool {
 // closed (the camera session must not outlive the producer while go2rtc is
 // busy replacing it), but the receivers stay: go2rtc moves them to the
 // replacement.
-func (p *Producer) Start() error {
+func (p *Producer) Start() (err error) {
 	defer p.release()
+	defer func() { p.handOver(err) }()
 
 	pending := p.pending
 	p.pending = nil
 	for _, m := range pending {
-		if _, err := p.handle(m); err != nil {
+		if _, err := p.forward(m); err != nil {
 			p.client.cfg.Log.Warnf("%v, reconnecting", err)
 			return err
 		}
@@ -481,7 +542,7 @@ func (p *Producer) Start() error {
 				}
 				return io.EOF
 			}
-			useful, err := p.handle(m)
+			useful, err := p.forward(m)
 			if err != nil {
 				p.client.cfg.Log.Warnf("%v, reconnecting", err)
 				return err
@@ -531,19 +592,58 @@ func (p *Producer) Start() error {
 	}
 }
 
-// release ends talk and the camera connection after Start.
+// release ends talk and the camera connection after Start. On a shared
+// connection only this producer's stream ends, the connection stays for the
+// other streams.
 func (p *Producer) release() {
 	p.stopTalk(0)
+	if p.shared != nil {
+		_ = p.stream.Stop(0)
+		_ = p.shared.Close()
+		return
+	}
 	_ = p.client.Close()
 }
 
 // Stop cancels at once. The goodbye to the camera (stream stop, talk reset)
 // is best effort within a short budget and never delays the close.
 func (p *Producer) Stop() error {
+	p.stopOnPurpose()
 	p.stopTalk(300 * time.Millisecond)
 	_ = p.stream.Stop(0)
 	p.client.Flush(stopFlushTimeout)
 	return p.Connection.Stop()
+}
+
+// forward is handle behind refetch: while the producer looks for the frame
+// it resumes after, frames of the already forwarded past still go through the
+// checks (parameter sets, keyframe state) but are not sent; they count as
+// proof of life. During the catch-up the video must be complete.
+func (p *Producer) forward(m *Media) (bool, error) {
+	if p.resume != nil {
+		past, err := p.refetchStep(m)
+		if err != nil {
+			return false, err
+		}
+		if past {
+			p.dry = true
+			_, err = p.handle(m)
+			p.dry = false
+			if p.gateKey {
+				p.needKey = true // a keyframe must reach the consumers first
+			}
+			return true, err
+		}
+	}
+	if p.gateKey && m.Kind == KindIframe {
+		p.gateKey = false
+	}
+	if p.catch.on && (m.Kind == KindIframe || m.Kind == KindPframe) {
+		if err := p.catchVideo(m); err != nil {
+			return false, err
+		}
+	}
+	return p.handle(m)
 }
 
 // handle forwards one frame. useful says whether it counts as proof of life.
@@ -561,7 +661,7 @@ func (p *Producer) handle(m *Media) (useful bool, err error) {
 			return false, nil
 		}
 		if p.audioKind != audioAAC {
-			return false, errors.New("bc: audio format changed")
+			return false, errAudioFormat
 		}
 		return p.writeAAC(m)
 
@@ -570,7 +670,7 @@ func (p *Producer) handle(m *Media) (useful bool, err error) {
 			return false, nil
 		}
 		if p.audioKind != audioADPCM {
-			return false, errors.New("bc: audio format changed")
+			return false, errAudioFormat
 		}
 		return p.writeADPCM(m)
 	}
@@ -620,9 +720,15 @@ func (p *Producer) handleVideo(m *Media) (bool, error) {
 		return false, nil
 	}
 
-	p.setBase()
+	if p.dry {
+		return true, nil
+	}
+	p.setBase(m.PTS)
 	us := p.baseUS + m.PTS
 	p.src.advance(us)
+	if p.refetch {
+		p.recordVideo(m, us)
+	}
 
 	p.video.WriteRTP(&rtp.Packet{
 		Header:  rtp.Header{Timestamp: uint32(us * 9 / 100)}, // µs to 90 kHz
@@ -747,27 +853,82 @@ func (s *sourceState) advance(us uint64) {
 	}
 }
 
-// setBase puts this producer's camera clock on the source's timeline: now, but
-// never before the end of what earlier producers of the source sent.
-func (p *Producer) setBase() {
+// setBase puts this producer's camera clock on the source's timeline: the
+// first media it forwards (at µs on its camera clock) goes out now, but never
+// before the end of what earlier producers of the source sent. The base is
+// modular: a stream resumed from the camera's buffer may start before 0.
+func (p *Producer) setBase(at uint64) {
 	if p.based {
 		return
 	}
 	p.based = true
-	p.baseUS = max(uint64(time.Since(processStart)/time.Microsecond), p.src.endUS.Load()+timelineGap)
+	start := max(uint64(time.Since(processStart)/time.Microsecond), p.src.endUS.Load()+timelineGap)
+	if !p.anchorFirst {
+		at = 0 // the camera clock's start goes there, as for every new stream
+	}
+	p.baseUS, p.anchorUS = start-at, start
 }
 
 // audioTS is the RTP timestamp of the audio frame's position pos on the
 // timeline, in samples of the given rate.
 func (p *Producer) audioTS(rate uint32, pos uint64) uint32 {
-	p.setBase()
-	return uint32(p.baseUS*uint64(rate)/1_000_000 + pos)
+	p.setBase(pos * 1_000_000 / uint64(rate))
+	base := int64(p.baseUS + p.audioShift) // signed: the base may be negative
+	return uint32(floorDiv(base*int64(rate), 1_000_000) + int64(pos))
+}
+
+func floorDiv(a, b int64) int64 {
+	q := a / b
+	if a%b != 0 && (a < 0) != (b < 0) {
+		q--
+	}
+	return q
 }
 
 // audioEnd moves the timeline to the end of an audio frame, so a replacement
 // producer continues after the audio too.
-func (p *Producer) audioEnd(rate uint32, pos, samples uint64) {
-	p.src.advance(p.baseUS + (pos+samples)*1_000_000/uint64(rate))
+func (p *Producer) audioEnd(m *Media, rate uint32, pos, samples uint64) {
+	end := p.baseUS + p.audioShift + (pos+samples)*1_000_000/uint64(rate)
+	p.src.advance(end)
+	if p.refetch {
+		p.recordAudio(m, end)
+	}
+}
+
+// audioSkip reports whether an audio frame is not to be sent: checked only
+// (refetch search) or repeated from before the break. The first audio sent
+// after a resume continues right after the audio sent before it.
+func (p *Producer) audioSkip(m *Media, rate uint32) bool {
+	if p.dry {
+		return true
+	}
+	if p.anchorFirst {
+		// after giving up on resuming: audio starts with the video it goes
+		// with, never before the place of the first video forwarded
+		if !p.based {
+			return true
+		}
+		if start := p.baseUS + m.AudioPos*1_000_000/uint64(rate); int64(start-p.anchorUS) < 0 {
+			return true
+		}
+	}
+	if !p.catch.audioAlign && len(p.catch.audioSkip) == 0 {
+		return false
+	}
+	if p.catchAudio(m) {
+		return true
+	}
+	if p.catch.audioAlign {
+		// the first new audio after the resume: never before the end of the
+		// audio sent (the two streams' audio clocks may differ a little), but
+		// after an audio outage it keeps its later place
+		p.catch.audioAlign = false
+		start := p.baseUS + m.AudioPos*1_000_000/uint64(rate)
+		if d := int64(p.catch.audioEnd - start); d > 0 {
+			p.audioShift = uint64(d)
+		}
+	}
+	return false
 }
 
 // nextSeq is the next audio RTP sequence number of the source.
@@ -782,7 +943,10 @@ func (p *Producer) writeAAC(m *Media) (bool, error) {
 		return false, nil
 	}
 	if info.format != p.audioFormat {
-		return false, errors.New("bc: audio format changed")
+		return false, errAudioFormat
+	}
+	if p.audioSkip(m, info.rate) {
+		return true, nil
 	}
 
 	pos, b := m.AudioPos, m.Data
@@ -807,7 +971,7 @@ func (p *Producer) writeAAC(m *Media) (bool, error) {
 		})
 		pos += uint64(f.blocks) * aac.AUTime
 	}
-	p.audioEnd(info.rate, pos, 0)
+	p.audioEnd(m, info.rate, pos, 0)
 	return true, nil
 }
 
@@ -815,6 +979,9 @@ func (p *Producer) writeADPCM(m *Media) (bool, error) {
 	samples, err := DecodeADPCM(m.Data)
 	if err != nil || len(samples) == 0 {
 		return false, nil
+	}
+	if p.audioSkip(m, adpcmSampleRate) {
+		return true, nil
 	}
 
 	payload := make([]byte, len(samples))
@@ -831,6 +998,6 @@ func (p *Producer) writeADPCM(m *Media) (bool, error) {
 		},
 		Payload: payload,
 	})
-	p.audioEnd(adpcmSampleRate, m.AudioPos, uint64(len(samples)))
+	p.audioEnd(m, adpcmSampleRate, m.AudioPos, uint64(len(samples)))
 	return true, nil
 }

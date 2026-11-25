@@ -33,6 +33,8 @@ URL-encode special characters in the password, for example `@` as `%40`.
 | `region`     | e.g. `Europe (Germany)`                 | UID sources only: ask a single Reolink lookup server, all are asked by default                             |
 | `local_ip`   | IPv4 address                            | UID sources only: the address reported to Reolink's register server, default the local IPv4 the system routes towards it |
 | `broadcast`  | IPv4 addresses, comma separated         | UID sources only: where the LAN query goes (ports 2015 and 2018) instead of every interface's broadcast address |
+| `refetch`    | `1` (default off)                       | after a connection broke off, fill the gap from the camera's own buffer (see "Refetch" below)              |
+| `sharedtcp`  | `1` (default off)                       | TCP sources only: the streams of one camera that all set it share one connection (see "Shared connection") |
 
 A host that is 10 or more capital letters and digits without a port is a UID, anything else is an address.
 
@@ -209,6 +211,38 @@ password costs one refusal, not one per stream.
 
 A stream whose video goes on while its audio stops for 15 s reconnects once (recorders would otherwise keep recording silence). If the
 audio stops again within 10 minutes, the source logs it and keeps the video running without audio instead of reconnecting again.
+
+## Refetch
+
+With `refetch=1` a stream that lost its connection does not leave a gap in recordings: the replacement connection asks the camera to
+start the stream up to 25 seconds back in its own buffer (`preRec` in the preview request), finds the last frame forwarded before the
+break (by its capture timestamp and content), and goes on from there on the same timeline with the consumers' decoder state (parameter
+sets, last keyframe). The consumers keep their decoders across the reconnect, so they get the missed frames instead of a jump.
+
+- During catch-up, the replacement checks the capture interval of every picture against the camera's cadence. A missing picture or
+  an interval that could cover two pictures holds dependent video until the next valid keyframe. Later gaps are checked the same way.
+- The replacement skips audio already delivered after the last video picture, matching blocks in order. It drops an unexpected block
+  while looking for the rest of that overlap, since the block may belong before audio already delivered. New audio resumes at its
+  camera time or the end of the previous audio, whichever is later. An unresolved overlap at the end of catch-up, or an old tail longer
+  than the 512 remembered blocks, makes the next preview start live.
+- Only a connection that failed hands over: a stream stopped because nobody watches, a format change, a camera that refuses the buffered
+  start (asked again live at once) or a replay that never found its frame leave nothing, the next connection starts live.
+- The buffer is limited by the camera (an RLC-810WA sub stream reached back about 19 s), and the break must be noticed first: over TCP
+  that is usually immediate, over the Reolink relay a camera that stopped sending takes about 10 s. If the replay does not reach back
+  far enough the stream goes on live from the next keyframe (`refetch: the camera's buffer does not reach back ...`); if the search runs
+  out while still in old footage the connection is restarted live.
+- The buffered frames arrive faster than real time (about ten times on the RLC-810WA), live viewers see a short fast-forward.
+- Works on TCP and UID sources.
+
+## Shared connection
+
+With `sharedtcp=1` the main, sub and extern stream of one TCP camera share one connection (one login), like the official client, which
+helps cameras that allow few sessions. Streams only share with each other when they all set the option and have the same credentials,
+channel and encryption. Each stream starts and stops on its own (late media of a stopped stream is dropped, a start that timed out is
+stopped); the last one closes the connection, and a new one is only dialed once the old one is closed. If the connection breaks, all its
+streams reconnect and share the new one. Two-way audio goes to one stream at a time; a new session starts after the camera confirmed
+the end of the previous one. PTZ uses a running stream's connection (a shared one too) and dials its own short control session only when
+none runs. UID sources are not shared.
 
 ## Notes and known limitations
 
