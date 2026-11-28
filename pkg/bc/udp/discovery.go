@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -83,9 +84,13 @@ const (
 	cfmRepeats     = 5
 )
 
+// defaultLookupHosts are the lookup servers asked in parallel: p2p and
+// p2p1..p2p16, like the official client (p2p4 and p2p16 resolve to 127.0.0.1
+// and are skipped by resolve). Source of truth: ../reolink-p2p
+// servers/servers.md.
 var defaultLookupHosts = func() []string {
 	hosts := []string{"p2p.reolink.com:9999"}
-	for i := 1; i <= 11; i++ {
+	for i := 1; i <= 16; i++ {
 		hosts = append(hosts, fmt.Sprintf("p2p%d.reolink.com:9999", i))
 	}
 	return hosts
@@ -230,12 +235,15 @@ func cooldownReset(uid string) {
 type lookupInfo struct {
 	reg, relay netip.AddrPort
 	via        netip.AddrPort
+	unknown    bool // the server answered that it does not know the UID
 }
 
 type regResult struct {
 	reg              netip.AddrPort
 	dev, dmap, relay netip.AddrPort // zero if not offered
 	sid              uint32
+	pushSeq          uint64 // the session's pushes up to here were merged into it
+	dmapPush         bool   // dmap came from an R2C_T
 }
 
 type found struct {
@@ -295,6 +303,7 @@ func Discover(ctx context.Context, uid string, opts Options) (*Conn, error) {
 				out <- outcome{err: err}
 				return
 			}
+			s.watchRegistration(reg)
 			f, err := s.race(ctx, reg, wantRemote, wantMap, wantRelay)
 			if err != nil {
 				s.close()
@@ -358,6 +367,7 @@ func Discover(ctx context.Context, uid string, opts Options) (*Conn, error) {
 	}
 	cc := o.Conn
 	cc.SID = winner.sid
+	cc.push = winner.sess.watch.Load()
 	return newConn(winner.sess.sock, true, winner.peer, winner.sess.cid, winner.did, cc), nil
 }
 
@@ -401,7 +411,13 @@ func registerLoop(ctx context.Context, uid string, o *Options, counted, attempte
 		}
 		counted.Store(true)
 		wait := cooldownFail(uid, o)
-		o.Log.Warnf("registration failed (%v), retrying in %s", err, wait)
+		if errors.Is(err, ErrUIDUnknown) {
+			// expected while a camera is not (yet) registered; the caller gets
+			// the error when the call ends
+			o.Log.Debugf("registration failed (%v), retrying in %s", err, wait)
+		} else {
+			o.Log.Warnf("registration failed (%v), retrying in %s", err, wait)
+		}
 	}
 }
 
@@ -422,6 +438,13 @@ type session struct {
 	handlers map[chan reply]struct{}
 
 	won atomic.Bool // a path has been chosen
+
+	pushes  []pushRec                 // R2C_T received, the newest, in order (under mu)
+	pushSeq uint64                    // pushes received so far (under mu)
+	watch   atomic.Pointer[pushWatch] // set once a registration is chosen
+
+	afterPushRecord func()                  // tests: pause the reader between recording and live delivery
+	regTargets      map[netip.AddrPort]bool // register servers asked (under mu)
 }
 
 func newSession(o *Options) (*session, error) {
@@ -451,6 +474,11 @@ func (s *session) onPacket(b []byte, from netip.AddrPort) {
 	}
 	d, ok := p.(*Discovery)
 	if !ok {
+		return
+	}
+	// pushes are unsolicited: kept in order, independent of any tid
+	if t, ok := d.XML.(*R2cT); ok {
+		s.recordPush(t, from)
 		return
 	}
 
@@ -615,6 +643,8 @@ func (e *CooldownError) Error() string {
 var (
 	ErrNoReply       = errors.New("no reply")
 	ErrNoLookupReply = errors.New("udp: no Reolink lookup server answered")
+	ErrUIDUnknown    = errors.New("udp: the lookup server does not know the camera")
+	errDupRegister   = errors.New("udp: register server already asked")
 	ErrRegisterFail  = errors.New("udp: the register server refused")
 	ErrConfirmFailed = errors.New("udp: the camera refused the connection")
 	errPathCompleted = errors.New("udp: another path already completed")
@@ -680,17 +710,37 @@ func (s *session) local(ctx context.Context, uid string) (*found, error) {
 
 // --- lookup and registration
 
+// lookupError marks a failure of the lookup step (as opposed to the
+// registration that follows it).
+type lookupError struct{ err error }
+
+func (e *lookupError) Error() string { return e.err.Error() }
+func (e *lookupError) Unwrap() error { return e.err }
+
 // lookup asks one lookup server where the register and relay servers are.
+// A server that does not know the UID answers at once with rsp -3 and no
+// addresses: that ends the request (ErrUIDUnknown) instead of repeating it.
 func (s *session) lookup(ctx context.Context, uid string, server netip.AddrPort) (lookupInfo, error) {
 	msg := &Discovery{XML: &C2mQ{UID: uid, OS: "MAC"}}
-	return request(ctx, s, msg, server, false, func(d *Discovery, _ netip.AddrPort) (lookupInfo, bool) {
-		if q, ok := d.XML.(*M2cQr); ok && q.Reg.Valid() && q.Relay.Valid() {
+	lk, err := request(ctx, s, msg, server, false, func(d *Discovery, from netip.AddrPort) (lookupInfo, bool) {
+		q, ok := d.XML.(*M2cQr)
+		if !ok || from != server {
+			return lookupInfo{}, false
+		}
+		if q.Rsp == 0 && q.Reg.Valid() && q.Relay.Valid() {
 			reg, _ := q.Reg.Addr()
 			relay, _ := q.Relay.Addr()
 			return lookupInfo{reg: reg, relay: relay, via: server}, true
 		}
+		if q.Rsp == -3 { // documented: the server does not know the UID
+			return lookupInfo{unknown: true}, true
+		}
 		return lookupInfo{}, false
 	})
+	if err == nil && lk.unknown {
+		return lookupInfo{}, fmt.Errorf("%w (%s)", ErrUIDUnknown, server)
+	}
+	return lk, err
 }
 
 func (s *session) registerAddress(ctx context.Context, uid string, lk lookupInfo) (*regResult, error) {
@@ -713,28 +763,170 @@ func (s *session) registerAddress(ctx context.Context, uid string, lk lookupInfo
 		r   *regResult
 		err error
 	}
-	got, err := request(ctx, s, msg, lk.reg, false, func(d *Discovery, _ netip.AddrPort) (reg, bool) {
+	s.mu.Lock()
+	if s.regTargets == nil {
+		s.regTargets = map[netip.AddrPort]bool{}
+	}
+	s.regTargets[lk.reg] = true
+	s.mu.Unlock()
+
+	// the answer is correlated by its tid; R2C_T pushes are recorded by the
+	// session in receive order (onPacket), so every push that came before
+	// this answer is merged with it
+	got, err := request(ctx, s, msg, lk.reg, false, func(d *Discovery, from netip.AddrPort) (reg, bool) {
+		// the tid space is small and reused: a late duplicate of another
+		// registration's answer must not settle this one
 		r, ok := d.XML.(*R2cCr)
-		if !ok {
+		if !ok || from != lk.reg {
 			return reg{}, false
 		}
 		// a refusal is a refusal with or without addresses
 		if r.Rsp == -1 || r.Rsp == -3 {
 			return reg{err: ErrRegisterFail}, true
 		}
-		if (r.Dev.Valid() || r.Dmap.Valid() || r.Relay.Valid()) && r.SID != nil {
-			res := &regResult{reg: lk.reg, sid: *r.SID}
-			res.dev, _ = r.Dev.Addr()
-			res.dmap, _ = r.Dmap.Addr()
-			res.relay, _ = r.Relay.Addr()
+		if r.SID == nil {
+			return reg{}, false
+		}
+		res := &regResult{reg: lk.reg, sid: *r.SID}
+		res.dev = validAddr(r.Dev)
+		res.dmap = validAddr(r.Dmap)
+		res.relay = validAddr(r.Relay)
+		pushes, seq := s.pushesOf(lk.reg, res.sid, 0)
+		for _, t := range pushes {
+			s.mergePush(res, t)
+		}
+		res.pushSeq = seq
+		if res.dev.IsValid() || res.dmap.IsValid() || res.relay.IsValid() {
 			return reg{r: res}, true
 		}
-		return reg{}, false
+		return reg{}, false // nothing usable yet, the server repeats
 	})
 	if err != nil {
 		return nil, err
 	}
 	return got.r, got.err
+}
+
+// validAddr is the address if it is usable (the package's rule), else zero.
+func validAddr(p *IpPort) netip.AddrPort {
+	if !p.Valid() {
+		return netip.AddrPort{}
+	}
+	a, _ := p.Addr()
+	return a
+}
+
+// pushRec is an R2C_T as it arrived; seq counts the session's pushes.
+type pushRec struct {
+	t    *R2cT
+	from netip.AddrPort
+	seq  uint64
+}
+
+// maxPushes bounds what a session keeps: the newest ones (the server repeats
+// its pushes about every 5 s, the ones that matter are recent).
+const maxPushes = 64
+
+// recordPush keeps an R2C_T (called by onPacket, in receive order) and shows
+// it to the watch of the chosen registration.
+func (s *session) recordPush(t *R2cT, from netip.AddrPort) {
+	if t.Rsp != 0 {
+		return
+	}
+	s.mu.Lock()
+	if !s.regTargets[from] {
+		s.mu.Unlock()
+		return // not from a register server this session asked
+	}
+	s.pushSeq++
+	if s.pushSeq == 1 {
+		// never logged on the reader: the sink may be slow
+		emit(s.o.Log.Debugf, "register server pushed R2C_T (dev %t, dmap %t)", t.Dev.Valid(), t.Dmap.Valid())
+	}
+	if len(s.pushes) == maxPushes {
+		s.pushes = s.pushes[1:]
+	}
+	s.pushes = append(s.pushes, pushRec{t, from, s.pushSeq})
+	// Registration can include this push in its snapshot as soon as we unlock.
+	w := s.watch.Load()
+	s.mu.Unlock()
+	if s.afterPushRecord != nil {
+		s.afterPushRecord()
+	}
+	if w != nil {
+		w.observe(t, from)
+	}
+}
+
+// pushesOf are the R2C_T of the registration with the register server reg
+// (exact endpoint) and session sid (or, without a sid, our cid) received
+// after position after, and the position up to which pushes were looked at.
+func (s *session) pushesOf(reg netip.AddrPort, sid uint32, after uint64) ([]*R2cT, uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []*R2cT
+	for _, p := range s.pushes {
+		if p.seq > after && p.from == reg && ofRegistration(p.t, sid, s.cid) {
+			out = append(out, p.t)
+		}
+	}
+	return out, s.pushSeq
+}
+
+// ofRegistration: the push carries the registration's sid (or none yet) and
+// our cid (or none).
+func ofRegistration(t *R2cT, sid uint32, cid int32) bool {
+	return (t.SID == sid || t.SID == 0) && (t.CID == cid || t.CID == 0) && (t.SID != 0 || t.CID != 0)
+}
+
+// mergePush takes dev/dmap from an R2C_T of the registration where R2C_C_R
+// had none usable.
+func (s *session) mergePush(res *regResult, t *R2cT) bool {
+	merged := false
+	if dev := validAddr(t.Dev); dev.IsValid() && !res.dev.IsValid() {
+		res.dev, merged = dev, true
+	}
+	if dmap := validAddr(t.Dmap); dmap.IsValid() && !res.dmap.IsValid() {
+		res.dmap, merged = dmap, true
+		res.dmapPush = true
+	}
+	return merged
+}
+
+// pushWatch follows the R2C_T of the chosen registration after it was made,
+// through discovery and the connection, and reports a dmap that turns up only
+// then. The path is not changed (an upgrade from the relay to a direct path
+// is a separate step), and the pushes never count as media.
+type pushWatch struct {
+	reg    netip.AddrPort
+	sid    uint32
+	cid    int32
+	dmap   netip.AddrPort // the one known at registration
+	log    Logger
+	logged atomic.Bool
+}
+
+func (w *pushWatch) observe(t *R2cT, from netip.AddrPort) {
+	if from != w.reg || t.Rsp != 0 || !ofRegistration(t, w.sid, w.cid) {
+		return
+	}
+	if dmap := validAddr(t.Dmap); dmap.IsValid() && dmap != w.dmap && w.logged.CompareAndSwap(false, true) {
+		// called on the socket reader (also under the connection's lock):
+		// the sink must not hold up media
+		emit(w.log.Infof, "register server offered dmap %s via R2C_T after the registration (path not changed)", dmap)
+	}
+}
+
+// watchRegistration starts the watch for reg; pushes that came in after the
+// registration's answer was handled (and before the watch) are looked at
+// too, the ones merged with the answer are not offers "after" it.
+func (s *session) watchRegistration(reg *regResult) {
+	w := &pushWatch{reg: reg.reg, sid: reg.sid, cid: s.cid, dmap: reg.dmap, log: s.o.Log}
+	s.watch.Store(w)
+	pushes, _ := s.pushesOf(reg.reg, reg.sid, reg.pushSeq)
+	for _, t := range pushes {
+		w.observe(t, reg.reg)
+	}
 }
 
 // getRegistration finds the camera at the Reolink servers: the cached lookup
@@ -745,15 +937,23 @@ func (s *session) getRegistration(ctx context.Context, uid string, quick bool) (
 		if lk, ok := cacheGet(cacheKey(uid, s.o)); ok {
 			s.o.Log.Debugf("using cached lookup for %s", uid)
 			if r, err := s.registerAddress(ctx, uid, lk); err == nil {
+				if r.dmapPush {
+					s.o.Log.Infof("register server offered dmap %s via R2C_T", r.dmap)
+				}
 				return r, nil
 			}
 			s.o.Log.Debugf("registration with the cached lookup failed, asking again")
 		}
 	}
 
+	// one request per address: several names share a host (p2p = p2p2)
 	var servers []netip.AddrPort
 	for _, h := range s.o.LookupHosts {
-		servers = append(servers, resolve(ctx, h)...)
+		for _, ap := range resolve(ctx, h) {
+			if !slices.Contains(servers, ap) {
+				servers = append(servers, ap)
+			}
+		}
 	}
 	if len(servers) == 0 {
 		return nil, errors.New("udp: cannot resolve the Reolink lookup servers")
@@ -766,15 +966,18 @@ func (s *session) getRegistration(ctx context.Context, uid string, quick bool) (
 	// Normally a lookup server answers within a few hundred ms. When none
 	// answers at all (servers or the path to them silent for a moment), the
 	// attempt ends early and the caller retries on a new socket.
-	var answered, silent atomic.Bool
+	// answered: a server named the register server; quiet: the quick give-up
+	// fired before that (servers that only said "unknown" do not stop it, the
+	// one that knows the camera may be the silent one)
+	var answered, quiet atomic.Bool
 	if quick {
-		quiet := time.AfterFunc(s.o.LookupTimeout, func() {
+		t := time.AfterFunc(s.o.LookupTimeout, func() {
 			if !answered.Load() {
-				silent.Store(true)
+				quiet.Store(true)
 				cancel()
 			}
 		})
-		defer quiet.Stop()
+		defer t.Stop()
 	}
 
 	type res struct {
@@ -791,12 +994,12 @@ func (s *session) getRegistration(ctx context.Context, uid string, quick bool) (
 		go func() {
 			defer wg.Done()
 			lk, err := s.lookup(ctx, uid, server)
-			if err == nil {
+			if err != nil {
+				err = &lookupError{err}
+			} else {
 				answered.Store(true)
-			}
-			if err == nil {
 				if _, dup := seen.LoadOrStore(lk.reg, true); dup {
-					err = errors.New("register server already asked")
+					err = errDupRegister
 				}
 			}
 			if err != nil {
@@ -825,23 +1028,59 @@ func (s *session) getRegistration(ctx context.Context, uid string, quick bool) (
 			cachePut(cacheKey(uid, s.o), r.lk)
 		}
 		s.o.Log.Debugf("registered with %s (relay %s)", r.lk.reg, r.lk.relay)
+		if r.r.dmapPush {
+			s.o.Log.Infof("register server offered dmap %s via R2C_T", r.r.dmap)
+		}
 		return r.r, nil
 	}
 	if err := outer.Err(); err != nil {
 		return nil, err
 	}
-	if silent.Load() {
+	// Servers that do not know the camera are the normal case (every live
+	// lookup server answers, and one of them, p2p15, has been down for a
+	// while): if the others only said "unknown" or nothing, the camera is not
+	// known (yet), which is no warning.
+	// Only lookup errors are classified; a register server that failed or
+	// timed out after a lookup answered is always a real failure.
+	var other, silent []error
+	unknown := 0
+	for _, e := range errs {
+		var le *lookupError
+		switch {
+		case errors.Is(e, errDupRegister):
+		case !errors.As(e, &le):
+			other = append(other, e)
+		case errors.Is(e, ErrUIDUnknown):
+			unknown++
+		case errors.Is(e, ErrNoReply) || errors.Is(e, context.Canceled):
+			silent = append(silent, e)
+		default:
+			other = append(other, e)
+		}
+	}
+	silentN := len(silent)
+	if quiet.Load() {
+		silentN = len(servers) - unknown - len(other)
+	}
+	switch {
+	case len(other) == 0 && unknown > 0:
+		return nil, fmt.Errorf("%w (%d unknown, %d without answer)", ErrUIDUnknown, unknown, silentN)
+	case len(other) == 0 && quiet.Load():
 		return nil, fmt.Errorf("%w within %s", ErrNoLookupReply, s.o.LookupTimeout)
+	case len(other) == 0 && len(silent) > 0:
+		return nil, fmt.Errorf("%w: %w", ErrNoLookupReply, errors.Join(silent...))
+	case len(other) == 0:
+		return nil, errors.New("udp: no Reolink register server returned the camera")
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	if unknown > 0 || len(silent) > 0 {
+		return nil, fmt.Errorf("udp: no Reolink register server returned the camera (%d unknown, %d without answer): %w", unknown, len(silent), errors.Join(other...))
 	}
-	return nil, fmt.Errorf("udp: no Reolink register server returned the camera: %w", errors.Join(errs...))
+	return nil, fmt.Errorf("udp: no Reolink register server returned the camera: %w", errors.Join(other...))
 }
 
 func resolve(ctx context.Context, hostport string) []netip.AddrPort {
 	if ap, err := netip.ParseAddrPort(hostport); err == nil {
-		return []netip.AddrPort{ap}
+		return []netip.AddrPort{netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())}
 	}
 	host, port, err := net.SplitHostPort(hostport)
 	if err != nil {

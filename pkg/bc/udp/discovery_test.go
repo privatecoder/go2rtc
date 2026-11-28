@@ -123,6 +123,11 @@ type cloud struct {
 	registers   atomic.Int32
 
 	lookupSilent atomic.Bool  // the lookup server answers nobody
+	noDev        atomic.Bool  // R2C_C_R without the camera's LAN address
+	noRelay      atomic.Bool  // R2C_C_R without the relay (sid only)
+	push         atomic.Int32 // R2C_T push: 0 none, 1 before R2C_C_R, 2 after it
+	pushAddrs    atomic.Bool  // the R2C_T carries dev and dmap (else empty, as since 2026-11)
+	pushDelay    atomic.Int64 // ns after R2C_C_R for push 2
 	lookupDelay  atomic.Int64 // ns before the lookup server answers
 	regDelay     atomic.Int64 // ns before the register server answers
 }
@@ -165,6 +170,22 @@ func newCloud(t *testing.T) *cloud {
 		r := &R2cCr{Dev: ipport(c.lan.addr), Dmap: ipport(c.pub.addr), Relay: ipport(c.relay.addr), NAT: "NULL", SID: &c.sid}
 		if c.noDmap.Load() {
 			r.Dmap = nil
+		}
+		if c.noDev.Load() {
+			r.Dev = nil
+		}
+		if c.noRelay.Load() {
+			r.Relay = nil
+		}
+		t := &R2cT{SID: c.sid, CID: q.CID}
+		if c.pushAddrs.Load() {
+			t.Dev, t.Dmap = ipport(c.lan.addr), ipport(c.pub.addr)
+		}
+		switch c.push.Load() {
+		case 1:
+			e.reply(from, 0, t) // unprompted, own tid
+		case 2:
+			time.AfterFunc(time.Duration(c.pushDelay.Load()), func() { e.reply(from, 0, t) })
 		}
 		if c.regFails.Add(-1) >= 0 {
 			r.SID, r.Rsp = nil, -3
@@ -559,9 +580,11 @@ func TestMethodAndRegion(t *testing.T) {
 	require.Equal(t, []string{"p2p6.reolink.com:9999"}, o.LookupHosts)
 	o = Options{}
 	o.setDefaults()
-	require.Len(t, o.LookupHosts, 12)
+	// p2p and p2p1..p2p16, like the official client (../reolink-p2p servers/servers.md)
+	require.Len(t, o.LookupHosts, 17)
 	require.Equal(t, "p2p.reolink.com:9999", o.LookupHosts[0])
 	require.Equal(t, "p2p11.reolink.com:9999", o.LookupHosts[11])
+	require.Equal(t, "p2p16.reolink.com:9999", o.LookupHosts[16])
 }
 
 func TestSessionRoutingByTID(t *testing.T) {

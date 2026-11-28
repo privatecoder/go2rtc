@@ -52,11 +52,14 @@ type C2mQ struct {
 }
 
 // M2cQr answers C2mQ with the register and relay servers.
+// Every live lookup server answers every C2mQ: one that does not know the
+// UID answers rsp -3 without reg/relay (../reolink-p2p servers/servers.md).
 type M2cQr struct {
 	Reg   *IpPort `xml:"reg"`
 	Relay *IpPort `xml:"relay"`
 	Log   *IpPort `xml:"log"`
 	T     *IpPort `xml:"t"`
+	Rsp   int32   `xml:"rsp"`
 }
 
 // C2rC registers our address with the register server and asks for the camera.
@@ -81,6 +84,18 @@ type R2cCr struct {
 	SID    *uint32 `xml:"sid"` // missing when rsp is -3
 	Rsp    int32   `xml:"rsp"` // 0 ok, -1 and -3 failure
 	AC     uint32  `xml:"ac"`
+}
+
+// R2cT is pushed by the register server after C2rC, often before R2cCr, and
+// repeated about every 5 s until C2rCfm. It may carry the camera's addresses
+// (dev, dmap) like R2cCr; the official client also takes them from here
+// (../reolink-p2p protocol/dmap.md). Since 2026-11 it arrives without them.
+type R2cT struct {
+	SID  uint32  `xml:"sid"`
+	Dev  *IpPort `xml:"dev"`
+	Dmap *IpPort `xml:"dmap"`
+	CID  int32   `xml:"cid"`
+	Rsp  int32   `xml:"rsp"`
 }
 
 // C2rCfm tells the register server which path was established.
@@ -174,6 +189,7 @@ func (*C2mQ) XMLName() string    { return "C2M_Q" }
 func (*M2cQr) XMLName() string   { return "M2C_Q_R" }
 func (*C2rC) XMLName() string    { return "C2R_C" }
 func (*R2cCr) XMLName() string   { return "R2C_C_R" }
+func (*R2cT) XMLName() string    { return "R2C_T" }
 func (*C2rCfm) XMLName() string  { return "C2R_CFM" }
 func (*R2cDisc) XMLName() string { return "R2C_DISC" }
 func (*C2dC) XMLName() string    { return "C2D_C" }
@@ -191,7 +207,7 @@ var messages = map[string]func() Message{}
 
 func init() {
 	for _, m := range []Message{
-		&C2mQ{}, &M2cQr{}, &C2rC{}, &R2cCr{}, &C2rCfm{}, &R2cDisc{}, &C2dC{}, &D2cCr{},
+		&C2mQ{}, &M2cQr{}, &C2rC{}, &R2cCr{}, &R2cT{}, &C2rCfm{}, &R2cDisc{}, &C2dC{}, &D2cCr{},
 		&C2dT{}, &D2cT{}, &C2dA{}, &D2cCfm{}, &C2dHb{}, &D2cHb{}, &C2dDisc{}, &D2cDisc{},
 	} {
 		typ := reflect.TypeOf(m).Elem()
@@ -199,7 +215,7 @@ func init() {
 	}
 }
 
-// ErrUnknownMessage is returned for P2P messages we do not use (R2C_T, ...).
+// ErrUnknownMessage is returned for P2P messages this client does not use.
 var ErrUnknownMessage = errors.New("udp: unknown P2P message")
 
 // parseXML parses a <P2P> document.
