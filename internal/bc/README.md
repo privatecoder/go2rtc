@@ -51,12 +51,21 @@ VPN. Nothing but the camera's port 9000 is involved.
 
 1. `local` - a broadcast with the UID on the LAN (ports 2015 and 2018), or straight to `addr` when it is set. The camera answers
    from its current IP, so this works with DHCP.
-2. `remote` - the Reolink lookup servers (`p2p*.reolink.com`, UDP 9999) tell where the camera is registered, and go2rtc tries the
-   camera's LAN address as the servers know it.
+2. `remote` - the Reolink lookup servers (`p2p.reolink.com` and `p2p1`...`p2p16.reolink.com`, UDP 9999, all in parallel, each
+   address once; names that resolve to 127.0.0.1 are skipped) tell where the camera is registered, and go2rtc tries the camera's
+   LAN address as the servers know it.
 3. `map` - hole punch: go2rtc and the camera send to each other's public addresses at the same time, so both NATs let the traffic
    through. The stream then flows directly between go2rtc and the camera, not through Reolink.
 4. `relay` (default) - if the hole punch does not succeed within 3 seconds, Reolink's relay server forwards the traffic. This works
-   behind any NAT, but every byte goes through Reolink and the bitrate may be lower.
+   behind any NAT, but every byte goes through Reolink and the bitrate may be lower. When the register server offers no public
+   address for the camera, the relay is used at once.
+
+The camera's addresses come from the register server's answer (`R2C_C_R`) and from the `R2C_T` messages it pushes; go2rtc takes
+them from both, like the Reolink app. Since 2026-11-11 the register servers have not offered a public address for the cameras
+checked so far (two cameras at different sites, re-checked on 2026-11-28; details and the daily check in the sibling knowledge base
+`reolink-p2p`: `protocol/dmap.md`, `findings/2026-11-28-server-check.md`), so those go through the relay (`no public address for
+the hole punch, using the relay`). Should an address turn up in an `R2C_T` only after go2rtc chose the relay, it is logged
+(`register server offered dmap ... via R2C_T`); the path stays the relay.
 
 Each level also tries the ones before it, all in parallel, and the first path that answers wins. The log shows the result at `info`:
 

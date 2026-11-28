@@ -236,7 +236,7 @@ func TestParseServerXML(t *testing.T) {
 	require.Equal(t, int32(-3), m.(*R2cCr).Rsp)
 
 	// messages we do not use are an identifiable error, garbage another
-	_, err = parseXML([]byte(`<P2P><R2C_T><sid>1</sid></R2C_T></P2P>`))
+	_, err = parseXML([]byte(`<P2P><R2C_DISC2><sid>1</sid></R2C_DISC2></P2P>`))
 	require.ErrorIs(t, err, ErrUnknownMessage)
 	_, err = parseXML([]byte(`<foo/>`))
 	require.Error(t, err)

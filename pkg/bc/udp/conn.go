@@ -53,6 +53,8 @@ type ConnConfig struct {
 	SeqLimit       uint32        // packet id (ours or the camera's) that ends the connection, 2^30 - 2^20
 	SID            uint32        // relay session id, for R2C_DISC; 0 on the LAN
 	Log            Logger
+
+	push *pushWatch // R2C_T of the registration, reported, never media; set by Discover
 }
 
 func (c *ConnConfig) setDefaults() {
@@ -321,6 +323,15 @@ func (c *Conn) sendHB() {
 // endpoint can carry an older or newer session with other ids.
 func (c *Conn) onPacket(b []byte, from netip.AddrPort) {
 	if from != c.peer {
+		if w := c.cfg.push; w != nil && from == w.reg {
+			if p, err := Decode(b); err == nil {
+				if d, ok := p.(*Discovery); ok {
+					if t, ok := d.XML.(*R2cT); ok {
+						w.observe(t, from)
+					}
+				}
+			}
+		}
 		return
 	}
 	p, err := Decode(b)
@@ -351,6 +362,10 @@ func (c *Conn) onPacket(b []byte, from netip.AddrPort) {
 				end = ErrPeerClosed
 			} else {
 				c.stats.Stale++
+			}
+		case *R2cT:
+			if w := c.cfg.push; w != nil {
+				w.observe(m, from) // reported only, no proof of life
 			}
 		case *R2cDisc:
 			if c.cfg.SID != 0 && m.SID == c.cfg.SID {
