@@ -1,0 +1,31 @@
+services:
+  go2rtc:
+    # Pin a release of this fork (GO2RTC_VERSION in .env), do not use :latest for a replacement you depend on.
+    image: ghcr.io/privatecoder/go2rtc:${GO2RTC_VERSION:?set GO2RTC_VERSION in .env}
+    container_name: go2rtc
+    restart: unless-stopped
+    # Bridge network: enough for UID (P2P/relay) and IP sources, and for discovery=local&addr=<camera IP>
+    # (directed UDP). Use host or macvlan only for discovery=local by LAN broadcast.
+    ports:
+      - "8554:8554"   # RTSP
+      - "8580:8580"   # livehls
+    env_file: .env
+    environment:
+      - TZ=${TZ:-UTC}
+    volumes:
+      - ./config:/config   # put go2rtc.yaml here
+    # Fail closed: without a config go2rtc would start with its defaults (admin API open on all interfaces).
+    # The image's tini entrypoint stays; only the command is replaced. The container exits (and restarts with
+    # the same message in the log) until /config/go2rtc.yaml is a readable, non-empty regular file
+    # (a missing file, an empty file, a directory of that name and an unreadable file all fail closed).
+    command:
+      - sh
+      - -c
+      - '[ -f /config/go2rtc.yaml ] && [ -r /config/go2rtc.yaml ] && [ -s /config/go2rtc.yaml ] || { echo "/config/go2rtc.yaml must be a readable, non-empty regular file" >&2; exit 1; }; exec go2rtc -config /config/go2rtc.yaml'
+    healthcheck:
+      # the admin API listens on 127.0.0.1 inside the container
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:1984/api"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

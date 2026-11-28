@@ -46,6 +46,6 @@ func apiFFmpeg(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := stream.Play(src); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, err.Error(), streams.PublisherStatus(err))
 	}
 }

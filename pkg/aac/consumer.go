@@ -57,3 +57,8 @@ func (c *Consumer) AddTrack(media *core.Media, codec *core.Codec, track *core.Re
 func (c *Consumer) WriteTo(wr io.Writer) (int64, error) {
 	return c.wr.WriteTo(wr)
 }
+
+func (c *Consumer) RollbackStagedTrack() bool {
+	c.RollbackLastSender()
+	return true
+}

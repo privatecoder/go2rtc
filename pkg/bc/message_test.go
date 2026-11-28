@@ -190,9 +190,12 @@ func TestVideoStartBinary(t *testing.T) {
 	require.Equal(t, m1.MsgNum, m2.MsgNum)
 	require.Len(t, m2.Binary, 30344)
 
-	// without that state the same bytes are not valid xml
-	_, _, err = bcCodec().Decode(s2)
-	require.Error(t, err)
+	// without that state the same bytes are not valid xml: as media they are
+	// still taken as binary (skipped by their length), never a broken stream
+	m3, _, err := bcCodec().Decode(s2)
+	require.NoError(t, err)
+	require.Nil(t, m3.Body)
+	require.Len(t, m3.Binary, 30344)
 }
 
 func TestB800Streams(t *testing.T) {
@@ -495,7 +498,9 @@ func TestReaderResyncBetweenMessages(t *testing.T) {
 
 	// garbage that looks like a lost udp packet, including a fake header
 	// whose body fails to parse and a partial magic at the end
-	bad := Header{MsgID: 3, BodyLen: 10, Class: ClassModern20}
+	// (a control message: undecodable media is skipped by length instead,
+	// see TestReaderMediaWithoutBinaryMode)
+	bad := Header{MsgID: MsgPing, BodyLen: 10, Class: ClassModern20}
 	junk := append(bad.Append(nil), []byte("not xml!!!")...)
 	junk = append(junk, 0xf0, 0xde, 0xbc)
 
@@ -527,13 +532,31 @@ func TestReaderResyncBetweenMessages(t *testing.T) {
 
 func TestReaderResyncBudget(t *testing.T) {
 	// valid magic followed by a body that never parses, over and over
-	bad := Header{MsgID: 3, BodyLen: 8, Class: ClassModern20}
+	bad := Header{MsgID: MsgPing, BodyLen: 8, Class: ClassModern20}
 	unit := append(bad.Append(nil), []byte("garbage!")...)
 	stream := bytes.Repeat(unit, 6000) // 168 KB of failures
 
 	r := NewReader(bytes.NewReader(stream), bcCodec())
 	_, err := r.ReadMessage()
 	require.ErrorIs(t, err, ErrResync)
+}
+
+// Media (msg 3) on a number that is not in binary mode (any more) is not a
+// broken stream: the header is sound, the message is skipped by its length.
+func TestReaderMediaWithoutBinaryMode(t *testing.T) {
+	media := Header{MsgID: MsgVideo, MsgNum: 7, BodyLen: 8, Class: ClassModern20}
+	ping := Header{MsgID: MsgPing, MsgNum: 8, Class: ClassModern20}
+	stream := append(media.Append(nil), []byte("\x00\x01\xffmedia")...)
+	stream = append(stream, ping.Append(nil)...)
+
+	r := NewReader(bytes.NewReader(stream), bcCodec())
+	m, err := r.ReadMessage()
+	require.NoError(t, err)
+	require.Equal(t, uint32(MsgVideo), m.MsgID)
+	require.NotNil(t, m.Binary)
+	m, err = r.ReadMessage()
+	require.NoError(t, err)
+	require.Equal(t, uint32(MsgPing), m.MsgID)
 }
 
 func TestExtensionXML(t *testing.T) {

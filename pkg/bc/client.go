@@ -17,13 +17,14 @@ import (
 const DefaultPort = "9000"
 
 var (
-	ErrClosed       = errors.New("bc: client closed")
-	ErrTimeout      = errors.New("bc: timeout waiting for camera reply")
-	ErrLoginFailed  = errors.New("bc: login failed, check username and password")
-	ErrPingTimeout  = errors.New("bc: camera stopped answering pings")
-	ErrWriteTimeout = errors.New("bc: write to the camera timed out")
-	ErrWriteQueue   = errors.New("bc: outbound queue full, camera does not read")
-	errPingUnsupp   = errors.New("bc: camera does not support pings")
+	ErrClosed         = errors.New("bc: client closed")
+	ErrTimeout        = errors.New("bc: timeout waiting for camera reply")
+	ErrLoginFailed    = errors.New("bc: login failed, check username and password")
+	ErrPreviewRefused = errors.New("bc: camera refused")
+	ErrPingTimeout    = errors.New("bc: camera stopped answering pings")
+	ErrWriteTimeout   = errors.New("bc: write to the camera timed out")
+	ErrWriteQueue     = errors.New("bc: outbound queue full, camera does not read")
+	errPingUnsupp     = errors.New("bc: camera does not support pings")
 )
 
 // StreamKind selects one of the camera's encoder streams.
@@ -113,6 +114,18 @@ type Config struct {
 
 	// Name prefixes every log message (the UID or host of the camera).
 	Name string
+	// camera identifies the camera (UID, or host and non-default port) for the
+	// login guard, set by Dial; Name is used if empty
+	camera string
+
+	// PreRecord makes StartStream ask for this many seconds of the camera's
+	// buffer before the live edge (at most 25, 0 = live), see refetch.go
+	PreRecord uint8
+
+	// refetch is set by Dial for a source with refetch=1; resume is what the
+	// producer whose connection broke off left, see refetch.go
+	refetch bool
+	resume  *handoff
 	// Log receives the diagnostics, default is the package level Log.
 	Log Logger
 }
@@ -177,9 +190,15 @@ type Client struct {
 	mu      sync.Mutex
 	subs    map[uint16]*sub
 	streams map[uint16]*Stream
-	talk    *Talk
-	closed  bool
-	err     error
+	// retired are msg_nums of streams that were stopped (or whose start
+	// failed): the camera may still send on them for a moment. They keep
+	// their binary framing, are not reused, and what arrives is dropped.
+	retired map[uint16]bool
+
+	connClosed chan struct{} // closed once the transport is closed
+	talk       *Talk
+	closed     bool
+	err        error
 
 	done chan struct{}
 	wg   sync.WaitGroup
@@ -214,7 +233,10 @@ func NewClient(conn io.ReadWriteCloser, cfg Config) *Client {
 		prio:    make(chan outItem, 8),
 		subs:    map[uint16]*sub{},
 		streams: map[uint16]*Stream{},
-		done:    make(chan struct{}),
+		retired: map[uint16]bool{},
+
+		connClosed: make(chan struct{}),
+		done:       make(chan struct{}),
 	}
 	c.wg.Add(2)
 	go c.readLoop()
@@ -256,6 +278,30 @@ func (c *Client) fail(err error) {
 	close(c.done)
 	c.mu.Unlock()
 	_ = c.conn.Close()
+	close(c.connClosed)
+}
+
+// transportClosed is closed once the camera connection itself is closed,
+// after Done.
+func (c *Client) transportClosed() <-chan struct{} { return c.connClosed }
+
+// retireGrace is how long a stopped stream's msg_num stays reserved.
+var retireGrace = 5 * time.Second
+
+// retire reserves a stopped stream's msg_num for retireGrace: late media on
+// it keeps its binary framing and is dropped, instead of being parsed as a
+// control message (which would lose the framing of the whole connection),
+// and no new request gets the number meanwhile.
+func (c *Client) retire(num uint16) {
+	c.mu.Lock()
+	c.retired[num] = true
+	c.mu.Unlock()
+	time.AfterFunc(retireGrace, func() {
+		c.codec.clearBinary(num)
+		c.mu.Lock()
+		delete(c.retired, num)
+		c.mu.Unlock()
+	})
 }
 
 // outItem is one encoded message for the writer, or a flush marker.
@@ -270,17 +316,11 @@ type outItem struct {
 func (c *Client) freeNumLocked() uint16 {
 	for {
 		n := uint16(c.num.Add(1))
-		if n == 0 || c.subs[n] != nil || c.streams[n] != nil || c.codec.isBinary(n) {
+		if n == 0 || c.subs[n] != nil || c.streams[n] != nil || c.retired[n] || c.codec.isBinary(n) {
 			continue
 		}
 		return n
 	}
-}
-
-func (c *Client) freeNum() uint16 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.freeNumLocked()
 }
 
 // send encodes m and queues it for the writer; it never blocks. A full queue
@@ -683,8 +723,17 @@ type Stream struct {
 
 // StartStream requests a stream (msg 3) and waits for the camera to accept.
 func (c *Client) StartStream(kind StreamKind) (*Stream, error) {
+	return c.startStream(kind, c.cfg.PreRecord, c.cfg.StreamBuffer)
+}
+
+// startStream is StartStream with the buffer seconds (preRec) and the queue
+// size of this stream, for clients shared by several streams.
+func (c *Client) startStream(kind StreamKind, preRec uint8, buffer int) (*Stream, error) {
+	if buffer <= 0 {
+		buffer = c.cfg.StreamBuffer
+	}
 	streamType, handle, name := kind.params()
-	st := &Stream{C: make(chan *Media, c.cfg.StreamBuffer), c: c, kind: kind}
+	st := &Stream{C: make(chan *Media, buffer), c: c, kind: kind}
 
 	// number, stream and waiter are registered in one step
 	c.mu.Lock()
@@ -702,18 +751,29 @@ func (c *Client) StartStream(kind StreamKind) (*Stream, error) {
 
 	err := c.send(&Message{
 		MsgID: MsgVideo, ChannelID: c.cfg.Channel, StreamType: streamType, MsgNum: st.num, Class: ClassModern24,
-		Body: &Body{Preview: &Preview{Version: XMLVersion, ChannelID: c.cfg.Channel, Handle: handle, StreamType: name}},
+		Body: &Body{Preview: &Preview{
+			Version: XMLVersion, ChannelID: c.cfg.Channel, Handle: handle, StreamType: name,
+			PreRec: min(preRec, maxPreRecord),
+		}},
 	})
 	if err == nil {
 		var r *Message
 		if r, err = sb.recv(c.cfg.ReplyTimeout); err == nil && r.ResponseCode != 200 {
-			err = fmt.Errorf("bc: camera refused the %s, code %d", name, r.ResponseCode)
+			err = fmt.Errorf("%w: the %s, code %d", ErrPreviewRefused, name, r.ResponseCode)
 		}
 	}
 	if err != nil {
 		st.unregister()
 		st.closeC()
-		c.codec.clearBinary(st.num)
+		if !errors.Is(err, ErrPreviewRefused) && !clientDone(c) {
+			// the start may have reached the camera (a late answer): stop
+			// it, the camera must not stream on unowned
+			_ = c.send(&Message{
+				MsgID: MsgVideoStop, ChannelID: c.cfg.Channel, StreamType: streamType, MsgNum: st.num, Class: ClassModern24,
+				Body: &Body{Preview: &Preview{Version: XMLVersion, ChannelID: c.cfg.Channel, Handle: handle}},
+			})
+		}
+		c.retire(st.num)
 		return nil, err
 	}
 	return st, nil
@@ -828,7 +888,7 @@ func (s *Stream) Stop(wait time.Duration) error {
 	s.stop.Do(func() {
 		s.unregister()
 		s.closeC()
-		defer s.c.codec.clearBinary(s.num)
+		defer s.c.retire(s.num)
 
 		c := s.c
 		select {

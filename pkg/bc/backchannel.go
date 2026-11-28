@@ -558,9 +558,13 @@ func (t *talker) abortSession() { t.dropSession() }
 func (p *Producer) stopTalk(wait time.Duration) { p.hub.cancelAll(wait) }
 
 // MarshalJSON adds the bytes sent for talk, which are counted atomically, to
-// the connection info (core.Connection.Send is a plain int).
+// the connection info (core.Connection.Send is a plain int), and the camera's
+// model and firmware.
 func (p *Producer) MarshalJSON() ([]byte, error) {
-	c := p.Connection
-	c.Send = int(p.talkSent.Load())
-	return json.Marshal(&c)
+	info := struct {
+		core.Connection
+		Device *VersionInfo `json:"device,omitempty"`
+	}{Connection: p.Connection, Device: p.Device}
+	info.Send = int(p.talkSent.Load())
+	return json.Marshal(&info)
 }

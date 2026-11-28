@@ -51,3 +51,8 @@ func (p *Probe) AddTrack(media *core.Media, codec *core.Codec, track *core.Recei
 func (p *Probe) Start() error {
 	return nil
 }
+
+func (p *Probe) RollbackStagedTrack() bool {
+	p.RollbackLastSender()
+	return true
+}

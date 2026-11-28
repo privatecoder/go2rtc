@@ -181,7 +181,10 @@ func inputMjpeg(w http.ResponseWriter, r *http.Request) {
 	prod, _ := mpjpeg.Open(r.Body)
 	prod.WithRequest(r)
 
-	stream.AddProducer(prod)
+	if err := stream.AddProducer(prod); err != nil {
+		http.Error(w, err.Error(), streams.PublisherStatus(err))
+		return
+	}
 
 	if err := prod.Start(); err != nil && err != io.EOF {
 		log.Warn().Err(err).Caller().Send()

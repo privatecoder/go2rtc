@@ -1,0 +1,59 @@
+# go2rtc replacing a Neolink container for Reolink cameras.
+# ${VAR} values come from the container environment (see .env.example); an unset variable stays as written.
+
+# Admin API and WebUI on loopback only: reachable from inside the container (health check), not from the network.
+#
+# To use the WebUI from the network, REPLACE this whole block (a second "listen:" key inside it is a duplicate-key
+# error and the API would silently stay open on all interfaces) with the following. The credentials come from the
+# environment (.env / Unraid Variables API_USER and API_PASSWORD) and MUST be set to real, non-empty values first: an
+# unset variable stays as the literal text "${API_PASSWORD}", and an empty username turns authentication off. The
+# values are pasted into the double-quoted YAML text, so they must not contain " \ $ { } or whitespace (user: only
+# letters, digits and - _ . ; password: letters, digits and - _ . ~ ! # + = , / @). Then publish port 1984 and check
+# from another machine that an anonymous request gets 401 AND the credentials get 200; withdraw the port if either
+# check fails (see README.md, "Exposing the admin API"):
+#
+#   api:
+#     listen: ":1984"
+#     username: "${API_USER}"
+#     password: "${API_PASSWORD}"
+api:
+  listen: "127.0.0.1:1984"
+
+rtsp:
+  listen: ":8554"   # RTSP server for Frigate, Home Assistant, VLC, ... (no login; see README.md, "Networking")
+
+# An empty listen turns off the fixed WebRTC listeners (TCP/UDP 8555). The module itself stays registered (API and source
+# handlers) and may still use ephemeral UDP ports for a negotiated WebRTC session; nothing here needs it.
+webrtc:
+  listen: ""
+
+# One key per camera stream: "<camera>/<stream>". A key opens ONE connection to the camera while somebody watches it
+# (RTSP, HLS, ...), and a second viewer of the same key shares that connection, it never opens another one.
+# main and sub are separate encoder streams of the camera, so watching both uses two connections.
+streams:
+  # Camera "frontdoor", by UID (Reolink P2P: local broadcast, hole punch, relay as the last resort).
+  "frontdoor/main": "bc://${FRONTDOOR_USER}:${FRONTDOOR_PASSWORD}@${FRONTDOOR_UID}?stream=main"
+  "frontdoor/sub": "bc://${FRONTDOOR_USER}:${FRONTDOOR_PASSWORD}@${FRONTDOOR_UID}?stream=sub"
+  # The same camera by IP (TCP port 9000), simplest and most robust if go2rtc can reach it:
+  # "frontdoor/main": "bc://${FRONTDOOR_USER}:${FRONTDOOR_PASSWORD}@192.168.1.50?stream=main"
+  # "frontdoor/sub": "bc://${FRONTDOOR_USER}:${FRONTDOOR_PASSWORD}@192.168.1.50?stream=sub"
+
+  # Camera "garden".
+  "garden/main": "bc://${GARDEN_USER}:${GARDEN_PASSWORD}@${GARDEN_UID}?stream=main"
+  "garden/sub": "bc://${GARDEN_USER}:${GARDEN_PASSWORD}@${GARDEN_UID}?stream=sub"
+  # "garden/main": "bc://${GARDEN_USER}:${GARDEN_PASSWORD}@192.168.1.51?stream=main"
+  # "garden/sub": "bc://${GARDEN_USER}:${GARDEN_PASSWORD}@192.168.1.51?stream=sub"
+
+# Plain live HLS (fMP4, hvc1/avc1, no audio) for players such as a TV widget.
+# The module is disabled when this block or "listen" is missing.
+livehls:
+  listen: ":8580"
+  allow: ["192.168.1.0/24"]   # optional IP/CIDR allowlist, 403 for everybody else
+  idle: 30s                   # release the camera this long after the last viewer request
+  target: 1                   # EXT-X-TARGETDURATION in seconds (keep the camera's GOP below it)
+  startup_wait: 8s            # first playlist request waits this long for a real segment
+  outage_grace: 15s           # no new segment for this long -> playlist answers 503
+  streams:
+    frontdoor:                # served as http://<host>:8580/frontdoor.m3u8
+      stream: "frontdoor/main"
+      warm: true              # keep the HLS window ready without viewers (holds one camera connection permanently)

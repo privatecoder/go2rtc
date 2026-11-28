@@ -2,7 +2,7 @@ package camera
 
 import (
 	"encoding/base64"
-	"strings"
+	"reflect"
 	"testing"
 
 	"github.com/AlexxIT/go2rtc/pkg/hap"
@@ -10,19 +10,23 @@ import (
 )
 
 func TestNilCharacter(t *testing.T) {
-	var res SetupEndpoints
+	var res SetupEndpointsResponse
 	char := &hap.Character{}
 	err := char.ReadTLV8(&res)
-	require.NotNil(t, err)
-	require.NotNil(t, strings.Contains(err.Error(), "can't read value"))
+	require.Error(t, err)
+	require.ErrorContains(t, err, "can't read value")
 }
 
 type testTLV8 struct {
-	name    string
-	value   string
-	actual  any
-	expect  any
-	noequal bool
+	name   string
+	value  string // the device's wire form
+	actual any
+	expect any
+	// canonical is our encoder's wire form when it differs from the device's:
+	// the only allowed difference is the array divider, 00 on the device and
+	// FF in our encoder (any of 00/FF/05 is a divider, tlv8.go).
+	canonical string
+	noequal   bool
 }
 
 func (test testTLV8) run(t *testing.T) {
@@ -45,8 +49,26 @@ func (test testTLV8) run(t *testing.T) {
 	t.Logf("%x\n", a)
 	t.Logf("%x\n", b)
 
-	if !test.noequal {
+	// the canonical output decodes to the same value
+	again := reflect.New(reflect.TypeOf(test.actual).Elem()).Interface()
+	require.NoError(t, dst.ReadTLV8(again))
+	require.Equal(t, test.expect, again)
+
+	if test.noequal {
+		return
+	}
+	if test.canonical == "" {
 		require.Equal(t, test.value, dst.Value)
+		return
+	}
+	require.Equal(t, test.canonical, dst.Value)
+	// device form and canonical form differ only at divider bytes
+	require.Equal(t, len(a), len(b))
+	for i := range a {
+		if a[i] != b[i] {
+			require.Equal(t, byte(0x00), a[i], "offset %d", i)
+			require.Equal(t, byte(0xFF), b[i], "offset %d", i)
+		}
 	}
 }
 
@@ -61,9 +83,10 @@ func TestAqaraG3(t *testing.T) {
 			},
 		},
 		{
-			name:   "114",
-			value:  "AaoBAQACEQEBAQIBAAAAAgECAwEABAEAAwsBAoAHAgI4BAMBHgAAAwsBAgAFAgLQAgMBHgAAAwsBAoACAgJoAQMBHgAAAwsBAuABAgIOAQMBHgAAAwsBAkABAgK0AAMBHgAAAwsBAgAFAgLAAwMBHgAAAwsBAgAEAgIAAwMBHgAAAwsBAoACAgLgAQMBHgAAAwsBAuABAgJoAQMBHgAAAwsBAkABAgLwAAMBHg==",
-			actual: &SupportedVideoStreamConfiguration{},
+			name:      "114",
+			value:     "AaoBAQACEQEBAQIBAAAAAgECAwEABAEAAwsBAoAHAgI4BAMBHgAAAwsBAgAFAgLQAgMBHgAAAwsBAoACAgJoAQMBHgAAAwsBAuABAgIOAQMBHgAAAwsBAkABAgK0AAMBHgAAAwsBAgAFAgLAAwMBHgAAAwsBAgAEAgIAAwMBHgAAAwsBAoACAgLgAQMBHgAAAwsBAuABAgJoAQMBHgAAAwsBAkABAgLwAAMBHg==",
+			canonical: "AaoBAQACEQEBAQIBAP8AAgECAwEABAEAAwsBAoAHAgI4BAMBHv8AAwsBAgAFAgLQAgMBHv8AAwsBAoACAgJoAQMBHv8AAwsBAuABAgIOAQMBHv8AAwsBAkABAgK0AAMBHv8AAwsBAgAFAgLAAwMBHv8AAwsBAgAEAgIAAwMBHv8AAwsBAoACAgLgAQMBHv8AAwsBAuABAgJoAQMBHv8AAwsBAkABAgLwAAMBHg==",
+			actual:    &SupportedVideoStreamConfiguration{},
 			expect: &SupportedVideoStreamConfiguration{
 				Codecs: []VideoCodecConfiguration{
 					{
@@ -112,9 +135,10 @@ func TestAqaraG3(t *testing.T) {
 			},
 		},
 		{
-			name:   "116",
-			value:  "AgEAAAACAQEAAAIBAg==",
-			actual: &SupportedRTPConfiguration{},
+			name:      "116",
+			value:     "AgEAAAACAQEAAAIBAg==",
+			canonical: "AgEA/wACAQH/AAIBAg==",
+			actual:    &SupportedRTPConfiguration{},
 			expect: &SupportedRTPConfiguration{
 				SRTPCryptoType: []byte{CryptoAES_CM_128_HMAC_SHA1_80, CryptoAES_CM_256_HMAC_SHA1_80, CryptoDisabled},
 			},
@@ -128,9 +152,10 @@ func TestAqaraG3(t *testing.T) {
 func TestHomebridge(t *testing.T) {
 	tests := []testTLV8{
 		{
-			name:   "114",
-			value:  "AcUBAQACHQEBAAAAAQEBAAABAQICAQAAAAIBAQAAAgECAwEAAwsBAkABAgK0AAMBHgAAAwsBAkABAgLwAAMBDwAAAwsBAkABAgLwAAMBHgAAAwsBAuABAgIOAQMBHgAAAwsBAuABAgJoAQMBHgAAAwsBAoACAgJoAQMBHgAAAwsBAoACAgLgAQMBHgAAAwsBAgAFAgLQAgMBHgAAAwsBAgAFAgLAAwMBHgAAAwsBAoAHAgI4BAMBHgAAAwsBAkAGAgKwBAMBHg==",
-			actual: &SupportedVideoStreamConfiguration{},
+			name:      "114",
+			value:     "AcUBAQACHQEBAAAAAQEBAAABAQICAQAAAAIBAQAAAgECAwEAAwsBAkABAgK0AAMBHgAAAwsBAkABAgLwAAMBDwAAAwsBAkABAgLwAAMBHgAAAwsBAuABAgIOAQMBHgAAAwsBAuABAgJoAQMBHgAAAwsBAoACAgJoAQMBHgAAAwsBAoACAgLgAQMBHgAAAwsBAgAFAgLQAgMBHgAAAwsBAgAFAgLAAwMBHgAAAwsBAoAHAgI4BAMBHgAAAwsBAkAGAgKwBAMBHg==",
+			canonical: "AcUBAQACHQEBAP8AAQEB/wABAQICAQD/AAIBAf8AAgECAwEAAwsBAkABAgK0AAMBHv8AAwsBAkABAgLwAAMBD/8AAwsBAkABAgLwAAMBHv8AAwsBAuABAgIOAQMBHv8AAwsBAuABAgJoAQMBHv8AAwsBAoACAgJoAQMBHv8AAwsBAoACAgLgAQMBHv8AAwsBAgAFAgLQAgMBHv8AAwsBAgAFAgLAAwMBHv8AAwsBAoAHAgI4BAMBHv8AAwsBAkAGAgKwBAMBHg==",
+			actual:    &SupportedVideoStreamConfiguration{},
 			expect: &SupportedVideoStreamConfiguration{
 				Codecs: []VideoCodecConfiguration{
 					{
@@ -176,9 +201,10 @@ func TestHomebridge(t *testing.T) {
 func TestScrypted(t *testing.T) {
 	tests := []testTLV8{
 		{
-			name:   "114",
-			value:  "AVIBAQACEwEBAQIBAAAAAgEBAAACAQIDAQADCwECAA8CAnAIAwEeAAADCwECgAcCAjgEAwEeAAADCwECAAUCAtACAwEeAAADCwECQAECAvAAAwEP",
-			actual: &SupportedVideoStreamConfiguration{},
+			name:      "114",
+			value:     "AVIBAQACEwEBAQIBAAAAAgEBAAACAQIDAQADCwECAA8CAnAIAwEeAAADCwECgAcCAjgEAwEeAAADCwECAAUCAtACAwEeAAADCwECQAECAvAAAwEP",
+			canonical: "AVIBAQACEwEBAQIBAP8AAgEB/wACAQIDAQADCwECAA8CAnAIAwEe/wADCwECgAcCAjgEAwEe/wADCwECAAUCAtACAwEe/wADCwECQAECAvAAAwEP",
+			actual:    &SupportedVideoStreamConfiguration{},
 			expect: &SupportedVideoStreamConfiguration{
 				Codecs: []VideoCodecConfiguration{
 					{
@@ -200,9 +226,10 @@ func TestScrypted(t *testing.T) {
 			},
 		},
 		{
-			name:   "115",
-			value:  "AScBAQMCIgEBAQIBAAMBAAAAAwEAAAADAQEAAAMBAQAAAwECAAADAQICAQA=",
-			actual: &SupportedAudioStreamConfiguration{},
+			name:      "115",
+			value:     "AScBAQMCIgEBAQIBAAMBAAAAAwEAAAADAQEAAAMBAQAAAwECAAADAQICAQA=",
+			canonical: "AScBAQMCIgEBAQIBAAMBAP8AAwEA/wADAQH/AAMBAf8AAwEC/wADAQICAQA=",
+			actual:    &SupportedAudioStreamConfiguration{},
 			expect: &SupportedAudioStreamConfiguration{
 				Codecs: []AudioCodecConfiguration{
 					{
@@ -224,9 +251,10 @@ func TestScrypted(t *testing.T) {
 			},
 		},
 		{
-			name:   "116",
-			value:  "AgEAAAACAQI=",
-			actual: &SupportedRTPConfiguration{},
+			name:      "116",
+			value:     "AgEAAAACAQI=",
+			canonical: "AgEA/wACAQI=",
+			actual:    &SupportedRTPConfiguration{},
 			expect: &SupportedRTPConfiguration{
 				SRTPCryptoType: []byte{CryptoAES_CM_128_HMAC_SHA1_80, CryptoDisabled},
 			},

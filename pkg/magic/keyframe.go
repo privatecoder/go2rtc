@@ -114,3 +114,8 @@ func (k *Keyframe) CodecName() string {
 func (k *Keyframe) WriteTo(wr io.Writer) (int64, error) {
 	return k.wr.WriteTo(wr)
 }
+
+func (k *Keyframe) RollbackStagedTrack() bool {
+	k.RollbackLastSender()
+	return true
+}

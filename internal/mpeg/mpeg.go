@@ -53,13 +53,23 @@ func inputMpegTS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// a protected destination is refused before the body is probed: the same
+	// 409 for an empty and for a valid upload
+	if stream.Protected() {
+		http.Error(w, streams.ErrProtected.Error(), http.StatusConflict)
+		return
+	}
+
 	client, err := mpegts.Open(r.Body)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
-	stream.AddProducer(client)
+	if err = stream.AddProducer(client); err != nil {
+		http.Error(w, err.Error(), streams.PublisherStatus(err))
+		return
+	}
 	defer stream.RemoveProducer(client)
 
 	if err = client.Start(); err != nil {

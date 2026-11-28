@@ -23,6 +23,13 @@ func (m *Muxer) AddTrack(codec *core.Codec) {
 	m.codecs = append(m.codecs, codec)
 }
 
+// RemoveLastTrack undoes the latest AddTrack (a binding that turned out dead).
+func (m *Muxer) RemoveLastTrack() {
+	if n := len(m.codecs); n > 0 {
+		m.dts, m.pts, m.codecs = m.dts[:n-1], m.pts[:n-1], m.codecs[:n-1]
+	}
+}
+
 func (m *Muxer) GetInit() ([]byte, error) {
 	mv := iso.NewMovie(1024)
 	mv.WriteFileType()

@@ -45,21 +45,26 @@ func (c *Consumer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
 		}
 	}
 
-	hdr := fmt.Sprintf(
-		"YUV4MPEG2 W%s H%s C%s\n",
-		core.Between(track.Codec.FmtpLine, "width=", ";"),
-		core.Between(track.Codec.FmtpLine, "height=", ";"),
-		core.Between(track.Codec.FmtpLine, "colorspace=", ";"),
-	)
-	if _, err := c.wr.Write([]byte(hdr)); err != nil {
-		return err
-	}
-
 	sender.HandleRTP(track)
 	c.Senders = append(c.Senders, sender)
 	return nil
 }
 
 func (c *Consumer) WriteTo(wr io.Writer) (int64, error) {
-	return c.wr.WriteTo(wr)
+	if len(c.Senders) == 0 {
+		return 0, core.ErrCantGetTrack
+	}
+	codec := c.Senders[0].Codec
+	hdr := fmt.Sprintf(
+		"YUV4MPEG2 W%s H%s C%s\n",
+		core.Between(codec.FmtpLine, "width=", ";"),
+		core.Between(codec.FmtpLine, "height=", ";"),
+		core.Between(codec.FmtpLine, "colorspace=", ";"),
+	)
+	return c.wr.WriteToWithPrefix(wr, []byte(hdr))
+}
+
+func (c *Consumer) RollbackStagedTrack() bool {
+	c.RollbackLastSender()
+	return true
 }

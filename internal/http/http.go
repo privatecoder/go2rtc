@@ -124,7 +124,10 @@ func apiStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	stream.AddProducer(client)
+	if err = stream.AddProducer(client); err != nil {
+		http.Error(w, err.Error(), streams.PublisherStatus(err))
+		return
+	}
 	defer stream.RemoveProducer(client)
 
 	if err = client.Start(); err != nil {

@@ -26,6 +26,7 @@ import (
 	"github.com/AlexxIT/go2rtc/internal/isapi"
 	"github.com/AlexxIT/go2rtc/internal/ivideon"
 	"github.com/AlexxIT/go2rtc/internal/kasa"
+	"github.com/AlexxIT/go2rtc/internal/livehls"
 	"github.com/AlexxIT/go2rtc/internal/mjpeg"
 	"github.com/AlexxIT/go2rtc/internal/mp4"
 	"github.com/AlexxIT/go2rtc/internal/mpeg"
@@ -66,6 +67,9 @@ func main() {
 		{"api", api.Init}, // init API before all others
 		{"ws", ws.Init},   // init WS API endpoint
 		{"", streams.Init},
+		// Live HLS protects its configured streams before any reader, publisher
+		// or API call can touch them (its listener starts late, see below)
+		{"livehls", livehls.Protect},
 		// Main sources and servers
 		{"http", http.Init},     // rtsp source, HTTP server
 		{"rtsp", rtsp.Init},     // rtsp source, RTSP server
@@ -115,6 +119,8 @@ func main() {
 		{"ngrok", ngrok.Init},
 		{"pinggy", pinggy.Init},
 		{"srtp", srtp.Init},
+		// Live HLS reads configured streams: must come after every source/scheme registrar
+		{"livehls", livehls.Init},
 	}
 
 	for _, m := range modules {

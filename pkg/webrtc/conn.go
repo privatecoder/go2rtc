@@ -20,6 +20,11 @@ type Conn struct {
 
 	pc *webrtc.PeerConnection
 
+	// AddTrack may rebind an existing sender or resolve a synthetic G.711
+	// codec. Admission rolls back only a newly allocated sender.
+	reusedSender bool
+	resampleName string
+
 	offer  string
 	closed core.Waiter
 }
@@ -208,8 +213,6 @@ func (c *Conn) getMediaCodec(remote *webrtc.TrackRemote) (*core.Media, *core.Cod
 	// sends new codec with new payload type to same media
 	// check GetTrack
 	panic(core.Caller())
-
-	return nil, nil
 }
 
 func sanitizeIP6(host string) string {

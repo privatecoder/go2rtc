@@ -61,3 +61,8 @@ func (b *Backchannel) Start() error {
 		}
 	}
 }
+
+func (b *Backchannel) RollbackStagedTrack() bool {
+	b.RollbackLastSender()
+	return true
+}

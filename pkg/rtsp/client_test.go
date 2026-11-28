@@ -10,10 +10,13 @@ import (
 )
 
 func TestTimeout(t *testing.T) {
-	Timeout = time.Millisecond
+	setTimeout(t, time.Millisecond)
 
 	ln, err := net.Listen("tcp", "localhost:0")
 	require.Nil(t, err)
+	// the listener must stay open until the end of the test: nothing else
+	// references it, and a garbage-collected listener resets the connection
+	t.Cleanup(func() { _ = ln.Close() })
 
 	client := NewClient("rtsp://" + ln.Addr().String() + "/stream")
 	client.Backchannel = true
@@ -26,19 +29,28 @@ func TestTimeout(t *testing.T) {
 }
 
 func TestMissedControl(t *testing.T) {
-	Timeout = time.Millisecond
+	setTimeout(t, time.Millisecond)
 
 	ln, err := net.Listen("tcp", "localhost:0")
 	require.Nil(t, err)
 
+	t.Cleanup(func() { _ = ln.Close() })
+
+	// the fake camera serves until the client goes away; it must not use t after
+	// the test ended (a closing connection is the normal end, not a failure)
 	go func() {
 		conn, err := ln.Accept()
-		require.Nil(t, err)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
 
 		b := make([]byte, 8192)
 		for {
 			n, err := conn.Read(b)
-			require.Nil(t, err)
+			if err != nil || n < 4 {
+				return
+			}
 
 			req := string(b[:n])
 
@@ -74,13 +86,18 @@ Session: 1
 `))
 
 			default:
-				t.Fail()
+				return // an unexpected request: the client side assertions fail
 			}
 		}
 	}()
 
 	client := NewClient("rtsp://" + ln.Addr().String() + "/stream")
 	client.Backchannel = true
+	t.Cleanup(func() {
+		if client.conn != nil {
+			_ = client.conn.Close()
+		}
+	})
 
 	err = client.Dial()
 	require.Nil(t, err)
@@ -92,4 +109,12 @@ Session: 1
 	ch, err := client.SetupMedia(client.Medias[2])
 	require.Nil(t, err)
 	require.Equal(t, ch, byte(4))
+}
+
+// setTimeout changes the package-wide client timeout for one test and restores it
+// (the tests used to leak 1 ms into every test that ran after them).
+func setTimeout(t *testing.T, d time.Duration) {
+	old := Timeout
+	Timeout = d
+	t.Cleanup(func() { Timeout = old })
 }

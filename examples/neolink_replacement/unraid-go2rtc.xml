@@ -1,0 +1,32 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>go2rtc-reolink</Name>
+  <Repository>ghcr.io/privatecoder/go2rtc:1.9.15-baichuan.N</Repository>
+  <Registry>https://github.com/privatecoder/go2rtc/pkgs/container/go2rtc</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/privatecoder/go2rtc/issues</Support>
+  <Project>https://github.com/privatecoder/go2rtc</Project>
+  <Overview>go2rtc with the native Baichuan source (bc://) for Reolink cameras: replaces a Neolink container, serves RTSP and plain live HLS. Pin the repository tag to a release of this fork (replace N), do not use latest. Put go2rtc.yaml (see examples/neolink_replacement) into the /config path before the first start.</Overview>
+  <Category>Tools: Network:Management</Category>
+  <WebUI/>
+  <ExtraParams>--health-cmd="curl -fsS http://127.0.0.1:1984/api" --health-interval=30s --health-retries=3</ExtraParams>
+  <PostArgs>sh -c '[ -f /config/go2rtc.yaml ] &amp;&amp; [ -r /config/go2rtc.yaml ] &amp;&amp; [ -s /config/go2rtc.yaml ] || { echo "/config/go2rtc.yaml must be a readable, non-empty regular file" &gt;&amp;2; exit 1; }; exec go2rtc -config /config/go2rtc.yaml'</PostArgs>
+  <DonateText/>
+  <DonateLink/>
+  <Requires/>
+  <Config Name="Config" Target="/config" Default="/mnt/user/appdata/go2rtc-reolink" Mode="rw" Description="Folder with go2rtc.yaml" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/go2rtc-reolink</Config>
+  <Config Name="RTSP" Target="8554" Default="8554" Mode="tcp" Description="RTSP server" Type="Port" Display="always" Required="true" Mask="false">8554</Config>
+  <Config Name="Live HLS" Target="8580" Default="8580" Mode="tcp" Description="livehls (http://HOST:8580/ALIAS.m3u8)" Type="Port" Display="always" Required="true" Mask="false">8580</Config>
+  <Config Name="Timezone" Target="TZ" Default="Europe/Berlin" Mode="" Description="Timezone of the logs" Type="Variable" Display="advanced" Required="false" Mask="false">Europe/Berlin</Config>
+  <Config Name="API user (only when exposing the admin API)" Target="API_USER" Default="" Mode="" Description="Leave empty while the admin API stays on loopback. To expose the API follow the README section 'Exposing the admin API': set a non-empty user here and replace the api block in go2rtc.yaml. Allowed characters for the user: letters, digits, - _ . (no colon, quotes, backslash, dollar sign, braces or whitespace)." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="API password (only when exposing the admin API)" Target="API_PASSWORD" Default="" Mode="" Description="Non-empty, long and random. Allowed characters: letters, digits, - _ . ~ ! # + = , / @ (no quotes, backslash, dollar sign, braces or whitespace). Apply before publishing port 1984." Type="Variable" Display="advanced" Required="false" Mask="true"/>
+  <Config Name="frontdoor user" Target="FRONTDOOR_USER" Default="admin" Mode="" Description="Camera user" Type="Variable" Display="always" Required="true" Mask="false">admin</Config>
+  <Config Name="frontdoor password" Target="FRONTDOOR_PASSWORD" Default="" Mode="" Description="Camera password, percent-encode reserved characters (@ = %40)" Type="Variable" Display="always" Required="true" Mask="true"/>
+  <Config Name="frontdoor UID" Target="FRONTDOOR_UID" Default="95270000AAAAAAAA" Mode="" Description="Camera UID" Type="Variable" Display="always" Required="true" Mask="false">95270000AAAAAAAA</Config>
+  <Config Name="garden user" Target="GARDEN_USER" Default="admin" Mode="" Description="Camera user" Type="Variable" Display="always" Required="false" Mask="false">admin</Config>
+  <Config Name="garden password" Target="GARDEN_PASSWORD" Default="" Mode="" Description="Camera password, percent-encode reserved characters (@ = %40)" Type="Variable" Display="always" Required="false" Mask="true"/>
+  <Config Name="garden UID" Target="GARDEN_UID" Default="95270000BBBBBBBB" Mode="" Description="Camera UID" Type="Variable" Display="always" Required="false" Mask="false">95270000BBBBBBBB</Config>
+</Container>

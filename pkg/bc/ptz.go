@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -51,7 +51,7 @@ func CameraKey(rawURL string) (string, error) {
 	if s := u.Query().Get("channel"); s != "" {
 		channel = core.ParseByte(s)
 	}
-	return strings.ToLower(u.Hostname()) + "/" + strconv.Itoa(int(channel)), nil
+	return hostKey(u) + "/" + strconv.Itoa(int(channel)), nil
 }
 
 // registry of the clients of running producers, by camera. PTZ commands use
@@ -65,6 +65,10 @@ var (
 
 func registerClient(key string, c *Client) {
 	registryMu.Lock()
+	if slices.Contains(registry[key], c) {
+		registryMu.Unlock() // a shared connection: registered by its first stream
+		return
+	}
 	registry[key] = append(registry[key], c)
 	close(registryChange)
 	registryChange = make(chan struct{})
@@ -364,12 +368,15 @@ func (p *PTZ) openControl(fl *dialFlight) {
 
 // login opens a session without a stream.
 func (p *PTZ) login() (*Client, error) {
-	conn, cfg, _, _, err := connect(p.rawURL, nil)
+	conn, cfg, _, _, done, err := connect(p.rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	c := NewClient(conn, cfg)
-	if _, err = c.Login(); err != nil {
+	_, err = c.Login()
+	loginResult(cfg, err)
+	done()
+	if err != nil {
 		_ = c.Close()
 		return nil, err
 	}

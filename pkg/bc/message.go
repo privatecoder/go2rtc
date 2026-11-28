@@ -341,7 +341,14 @@ func (c *Codec) parse(buf []byte) (*Message, int, error) {
 		} else {
 			m.Body, err = ParseBody(dec)
 			if err != nil {
-				return nil, 0, fmt.Errorf("bc: payload xml: %w", err)
+				if h.MsgID != MsgVideo {
+					return nil, 0, fmt.Errorf("bc: payload xml: %w", err)
+				}
+				// media of a stream whose number is no longer in binary mode
+				// (stopped, the camera still sends for a moment): the header
+				// is sound, so the message is skipped by its length instead of
+				// losing the framing of the whole connection
+				m.Binary, m.Body = append([]byte(nil), payBuf...), nil
 			}
 		}
 	}

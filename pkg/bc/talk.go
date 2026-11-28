@@ -55,18 +55,28 @@ func TalkFormat(cfg *TalkConfig) (sampleRate uint32, dataBytes int, err error) {
 }
 
 // TalkReset ends any talk session of the camera (msg 11).
-func (c *Client) TalkReset() error { return c.talkReset(c.cfg.ReplyTimeout, nil) }
-
-func (c *Client) talkReset(timeout time.Duration, cancel <-chan struct{}) error {
-	sb, err := c.subscribeNew(MsgTalkReset)
+func (c *Client) TalkReset() error {
+	sb, err := c.queueTalkReset()
 	if err != nil {
 		return err
 	}
 	defer sb.close()
+	return waitTalkReset(sb, c.cfg.ReplyTimeout, nil)
+}
 
-	if err = c.sendReset(sb.num); err != nil {
-		return err
+func (c *Client) queueTalkReset() (*sub, error) {
+	sb, err := c.subscribeNew(MsgTalkReset)
+	if err != nil {
+		return nil, err
 	}
+	if err := c.sendReset(sb.num); err != nil {
+		sb.close()
+		return nil, err
+	}
+	return sb, nil
+}
+
+func waitTalkReset(sb *sub, timeout time.Duration, cancel <-chan struct{}) error {
 	r, err := sb.recvCancel(timeout, cancel)
 	if err != nil {
 		return err
@@ -93,7 +103,7 @@ const (
 
 // Talk is a running talk session: blocks go out as msg 202 under one msg_num.
 //
-// The session owns the camera's single talk slot from the accepted config
+// The session owns the camera's single talk slot from the first config
 // (msg 201) until the reset (msg 11) has been answered, or the transport
 // failed. A successor's config therefore always follows the predecessor's
 // reset on the wire, and no block follows the reset of its own session: Send
@@ -112,6 +122,7 @@ type Talk struct {
 	endOnce   sync.Once
 	rejected  chan struct{} // closed when the camera answers a block with an error
 	rejectErr error
+	resetErr  error // the camera's answer to the reset
 }
 
 // StartTalk sends the talk config (msg 201). A 422 means another client is
@@ -146,8 +157,10 @@ func (c *Client) StartTalkCancel(cfg TalkConfig, cancel <-chan struct{}) (*Talk,
 		}
 		c.mu.Unlock()
 
-		// a session that is being reset keeps the slot until the camera answered
-		if !prev.isClosing() {
+		// a session that is being reset keeps the slot until the camera answered;
+		// one that has just finished (state closed, slot not yet cleared by finish)
+		// is waited for as well: only an ACTIVE session makes the call busy
+		if prev.isActive() {
 			return nil, ErrTalkBusy
 		}
 		select {
@@ -162,17 +175,20 @@ func (c *Client) StartTalkCancel(cfg TalkConfig, cancel <-chan struct{}) (*Talk,
 	}
 
 	if err = t.start(&cfg, cancel); err != nil {
-		t.finish()
+		// A reset in flight owns completion even after the caller leaves.
+		if t.isActive() {
+			t.finish()
+		}
 		return nil, err
 	}
 	go t.watchAcks()
 	return t, nil
 }
 
-func (t *Talk) isClosing() bool {
+func (t *Talk) isActive() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.state == talkClosing
+	return t.state == talkActive
 }
 
 func (t *Talk) start(cfg *TalkConfig, cancel <-chan struct{}) error {
@@ -198,13 +214,13 @@ func (t *Talk) start(cfg *TalkConfig, cancel <-chan struct{}) error {
 		}
 		if r, err = sb.recvCancel(c.cfg.ReplyTimeout, cancel); err != nil {
 			// the camera may have accepted it: do not leave it with a session nobody uses
-			_ = c.sendReset(c.freeNum())
+			t.StopAsync()
 			return fmt.Errorf("bc: talk config: %w", err)
 		}
 		if r.ResponseCode != 422 || attempt > 0 {
 			break
 		}
-		if err = c.talkReset(c.cfg.ReplyTimeout, cancel); err != nil {
+		if err = t.resetForRetry(cancel); err != nil {
 			return fmt.Errorf("bc: talk reset: %w", err)
 		}
 	}
@@ -215,6 +231,27 @@ func (t *Talk) start(cfg *TalkConfig, cancel <-chan struct{}) error {
 	t.sub, err = c.subscribeNew(MsgTalk)
 	if err == nil {
 		t.num = t.sub.num
+	}
+	return err
+}
+
+// A 422 needs a reset before the retry. If setup is canceled during that
+// wait, its already queued reset keeps the slot for the original deadline.
+func (t *Talk) resetForRetry(cancel <-chan struct{}) error {
+	sb, err := t.c.queueTalkReset()
+	if err != nil {
+		return err
+	}
+	timeout := t.c.cfg.ReplyTimeout
+	deadline := time.Now().Add(timeout)
+	err = waitTalkReset(sb, timeout, cancel)
+	if errors.Is(err, ErrCanceled) {
+		t.mu.Lock()
+		t.state = talkClosing
+		t.mu.Unlock()
+		go t.finishReset(sb, deadline)
+	} else {
+		sb.close()
 	}
 	return err
 }
@@ -322,50 +359,55 @@ func (t *Talk) Stop() error { return t.StopCancel(2*time.Second, nil) }
 
 // StopCancel is Stop with its own wait budget and a cancel channel. The
 // reset is queued while the session mutex is held, so it follows every block
-// queued before; no block can follow it. The slot stays taken until the
-// camera answered (or the budget, cancel or the transport ended the wait).
+// queued before; no block can follow it. The caller may stop waiting (budget,
+// cancel), the session keeps the client's talk slot until the camera answered
+// the reset, the connection closed or the reply timeout passed: one owner per
+// reset, however many stop calls there are.
 func (t *Talk) StopCancel(wait time.Duration, cancel <-chan struct{}) error {
+	if err := t.beginReset(); err != nil {
+		return err
+	}
+	select {
+	case <-t.ended:
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		return t.resetErr
+	case <-time.After(wait):
+	case <-cancel:
+	}
+	return nil
+}
+
+// StopAsync ends the session without waiting for the camera: the reset is
+// queued (after the blocks already queued) and the call returns at once; the
+// slot is released when the reset is answered, as with StopCancel.
+func (t *Talk) StopAsync() { _ = t.beginReset() }
+
+// beginReset sends the reset of an active session and hands the wait for the
+// answer to one goroutine that releases the slot. On a session that is
+// already closing or closed it does nothing.
+func (t *Talk) beginReset() error {
 	t.mu.Lock()
 	if t.state != talkActive {
 		t.mu.Unlock()
-		select {
-		case <-t.ended:
-		case <-time.After(wait):
-		case <-cancel:
-		}
 		return nil
 	}
 	t.state = talkClosing
-
-	sb, err := t.c.subscribeNew(MsgTalkReset)
-	if err == nil {
-		err = t.c.sendReset(sb.num)
-	}
+	sb, err := t.c.queueTalkReset()
 	t.mu.Unlock()
 	if err != nil {
 		t.finish()
 		return err
 	}
-	defer sb.close()
-
-	r, err := sb.recvCancel(wait, cancel)
-	t.finish()
-	if err == nil && r.ResponseCode != 200 {
-		err = fmt.Errorf("bc: camera did not accept the talk stop, code %d", r.ResponseCode)
-	}
-	return err
+	go t.finishReset(sb, time.Now().Add(t.c.cfg.ReplyTimeout))
+	return nil
 }
 
-// StopAsync ends the session without waiting for the camera: the reset is
-// only queued (after the blocks already queued) and the slot is released at
-// once. For forced shutdown, when the transport is going away anyway.
-func (t *Talk) StopAsync() {
+func (t *Talk) finishReset(sb *sub, deadline time.Time) {
+	err := waitTalkReset(sb, time.Until(deadline), nil)
+	sb.close()
 	t.mu.Lock()
-	was := t.state
-	t.state = talkClosed
-	if was == talkActive {
-		_ = t.c.sendReset(t.c.freeNum())
-	}
+	t.resetErr = err
 	t.mu.Unlock()
 	t.finish()
 }

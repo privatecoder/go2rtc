@@ -2,7 +2,12 @@
 .tmp/
 
 go2rtc.yaml
+# the distributable example config (an operator's config/go2rtc.yaml next to it stays ignored)
+!examples/neolink_replacement/go2rtc.yaml
 go2rtc.json
+
+# real environment file of the Neolink-replacement example (holds camera credentials)
+examples/neolink_replacement/.env
 
 go2rtc_freebsd*
 go2rtc_linux*
