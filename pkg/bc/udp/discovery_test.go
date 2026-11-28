@@ -121,6 +121,10 @@ type cloud struct {
 	regFails    atomic.Int32 // refuse this many registrations first
 	lookups     atomic.Int32
 	registers   atomic.Int32
+
+	lookupSilent atomic.Bool  // the lookup server answers nobody
+	lookupDelay  atomic.Int64 // ns before the lookup server answers
+	regDelay     atomic.Int64 // ns before the register server answers
 }
 
 func newCloud(t *testing.T) *cloud {
@@ -141,7 +145,15 @@ func newCloud(t *testing.T) *cloud {
 	c.lookup.serve(func(e *endpoint, d *Discovery, from netip.AddrPort) {
 		if _, ok := d.XML.(*C2mQ); ok {
 			c.lookups.Add(1)
-			e.reply(from, d.TID, &M2cQr{Reg: ipport(c.reg.addr), Relay: ipport(c.relay.addr)})
+			if c.lookupSilent.Load() {
+				return
+			}
+			reply := &M2cQr{Reg: ipport(c.reg.addr), Relay: ipport(c.relay.addr)}
+			if delay := time.Duration(c.lookupDelay.Load()); delay > 0 {
+				time.AfterFunc(delay, func() { e.reply(from, d.TID, reply) })
+				return
+			}
+			e.reply(from, d.TID, reply)
 		}
 	})
 	c.reg.serve(func(e *endpoint, d *Discovery, from netip.AddrPort) {
@@ -161,6 +173,10 @@ func newCloud(t *testing.T) *cloud {
 			r = &R2cCr{NAT: "NULL", Rsp: -3}
 		}
 		_ = q
+		if delay := time.Duration(c.regDelay.Load()); delay > 0 {
+			time.AfterFunc(delay, func() { e.reply(from, d.TID, r) })
+			return
+		}
 		e.reply(from, d.TID, r)
 	})
 	c.lan.serve(func(e *endpoint, d *Discovery, from netip.AddrPort) {
