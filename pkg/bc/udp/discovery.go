@@ -67,11 +67,15 @@ type Options struct {
 	Broadcasts   []netip.AddrPort // where the LAN query goes, interface broadcasts on 2015 and 2018
 	LocalIP      netip.Addr       // reported to the register server, else the IPv4 routed towards it
 	ReplyTimeout time.Duration    // each request, 15 s
-	ResendWait   time.Duration    // requests are repeated, 500 ms
-	MapTimeout   time.Duration    // the relay method waits this long for the punch, 3 s
-	BackoffBase  time.Duration    // registration retry delay, 1 s doubling
-	BackoffMax   time.Duration    // 30 s
-	NoCache      bool             // no lookup cache
+	// LookupTimeout bounds how long the lookup servers are asked when none of
+	// them answers at all, 4 s: then the attempt ends and the next one starts
+	// on a new socket, instead of waiting out the full ReplyTimeout.
+	LookupTimeout time.Duration
+	ResendWait    time.Duration // requests are repeated, 500 ms
+	MapTimeout    time.Duration // the relay method waits this long for the punch, 3 s
+	BackoffBase   time.Duration // registration retry delay, 1 s doubling
+	BackoffMax    time.Duration // 30 s
+	NoCache       bool          // no lookup cache
 }
 
 const (
@@ -111,6 +115,9 @@ func (o *Options) setDefaults() {
 	o.Log = o.Log.Filled()
 	if o.ReplyTimeout == 0 {
 		o.ReplyTimeout = 15 * time.Second
+	}
+	if o.LookupTimeout == 0 {
+		o.LookupTimeout = 4 * time.Second
 	}
 	if o.ResendWait == 0 {
 		o.ResendWait = 500 * time.Millisecond
@@ -358,6 +365,10 @@ func Discover(ctx context.Context, uid string, opts Options) (*Conn, error) {
 // growing delay: the servers only learn about a new connection attempt lazily
 // and the first tries fail.
 func registerLoop(ctx context.Context, uid string, o *Options, counted, attempted *atomic.Bool) (*session, *regResult, error) {
+	// only the first attempt gives up early on silent lookup servers: a server
+	// that is reachable but slower than LookupTimeout must get its chance on
+	// the retry, else a reachable camera could never be found
+	quick := true
 	for {
 		// the cooldown is looked at again after every wait: another call for the
 		// same camera may have extended it meanwhile
@@ -379,7 +390,8 @@ func registerLoop(ctx context.Context, uid string, o *Options, counted, attempte
 		if err != nil {
 			return nil, nil, err
 		}
-		reg, err := s.getRegistration(ctx, uid)
+		reg, err := s.getRegistration(ctx, uid, quick)
+		quick = false
 		if err == nil {
 			return s, reg, nil
 		}
@@ -602,6 +614,7 @@ func (e *CooldownError) Error() string {
 
 var (
 	ErrNoReply       = errors.New("no reply")
+	ErrNoLookupReply = errors.New("udp: no Reolink lookup server answered")
 	ErrRegisterFail  = errors.New("udp: the register server refused")
 	ErrConfirmFailed = errors.New("udp: the camera refused the connection")
 	errPathCompleted = errors.New("udp: another path already completed")
@@ -727,7 +740,7 @@ func (s *session) registerAddress(ctx context.Context, uid string, lk lookupInfo
 // getRegistration finds the camera at the Reolink servers: the cached lookup
 // first, then all lookup servers in parallel, each answer registered with its
 // register server; the first registration that works wins.
-func (s *session) getRegistration(ctx context.Context, uid string) (*regResult, error) {
+func (s *session) getRegistration(ctx context.Context, uid string, quick bool) (*regResult, error) {
 	if !s.o.NoCache {
 		if lk, ok := cacheGet(cacheKey(uid, s.o)); ok {
 			s.o.Log.Debugf("using cached lookup for %s", uid)
@@ -746,8 +759,23 @@ func (s *session) getRegistration(ctx context.Context, uid string) (*regResult, 
 		return nil, errors.New("udp: cannot resolve the Reolink lookup servers")
 	}
 
+	outer := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	// Normally a lookup server answers within a few hundred ms. When none
+	// answers at all (servers or the path to them silent for a moment), the
+	// attempt ends early and the caller retries on a new socket.
+	var answered, silent atomic.Bool
+	if quick {
+		quiet := time.AfterFunc(s.o.LookupTimeout, func() {
+			if !answered.Load() {
+				silent.Store(true)
+				cancel()
+			}
+		})
+		defer quiet.Stop()
+	}
 
 	type res struct {
 		r   *regResult
@@ -763,6 +791,9 @@ func (s *session) getRegistration(ctx context.Context, uid string) (*regResult, 
 		go func() {
 			defer wg.Done()
 			lk, err := s.lookup(ctx, uid, server)
+			if err == nil {
+				answered.Store(true)
+			}
 			if err == nil {
 				if _, dup := seen.LoadOrStore(lk.reg, true); dup {
 					err = errors.New("register server already asked")
@@ -796,6 +827,12 @@ func (s *session) getRegistration(ctx context.Context, uid string) (*regResult, 
 		s.o.Log.Debugf("registered with %s (relay %s)", r.lk.reg, r.lk.relay)
 		return r.r, nil
 	}
+	if err := outer.Err(); err != nil {
+		return nil, err
+	}
+	if silent.Load() {
+		return nil, fmt.Errorf("%w within %s", ErrNoLookupReply, s.o.LookupTimeout)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -817,7 +854,13 @@ func resolve(ctx context.Context, hostport string) []netip.AddrPort {
 	p, _ := netip.ParseAddrPort("0.0.0.0:" + port)
 	var out []netip.AddrPort
 	for _, ip := range ips {
-		out = append(out, netip.AddrPortFrom(ip.Unmap(), p.Port()))
+		ip = ip.Unmap()
+		// a name that resolves to this host (p2p4.reolink.com points to
+		// 127.0.0.1 in Reolink's DNS) can never answer
+		if ip.IsLoopback() || ip.IsUnspecified() {
+			continue
+		}
+		out = append(out, netip.AddrPortFrom(ip, p.Port()))
 	}
 	return out
 }
