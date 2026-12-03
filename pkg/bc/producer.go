@@ -139,7 +139,8 @@ type Producer struct {
 	anchorUS    uint64       // where it went
 	audioShift  uint64       // µs added to this producer's audio timeline (modular)
 
-	talkCfg  *TalkConfig // nil if the camera has no usable talk
+	talkCfg  *TalkConfig // nil if the camera has no usable talk, or has not answered yet (talkLazy)
+	talkLazy *talkLazy   // set when the camera did not answer the talk query in time
 	hub      *talkHub
 	talkSent atomic.Int64 // bytes of talk blocks sent
 }
@@ -184,7 +185,17 @@ func newProducer(client *Client, ref *sharedRef, remote string, cfg Config, kind
 	// version query runs next to the talk probe
 	key, _ := CameraKey(source)
 	version := startVersion(client, key)
-	talkCfg := probeTalk(client)
+	var talkCfg *TalkConfig
+	talkPending := false
+	if !cfg.noBackchannel {
+		var outcome talkOutcome
+		talkCfg, outcome = probeTalk(client, nil)
+		switch outcome {
+		case talkTimeout:
+			client.cfg.Log.Infof("talk: the camera did not answer the talk query within %s, it is asked again when a microphone sends audio", talkAbilityTimeout)
+			talkPending = true
+		}
+	}
 	device := version()
 
 	if cfg.resume != nil && cfg.PreRecord > 0 {
@@ -223,6 +234,9 @@ func newProducer(client *Client, ref *sharedRef, remote string, cfg Config, kind
 		Device:  device,
 	}
 	p.hub = &talkHub{p: p}
+	if talkPending {
+		p.talkLazy = &talkLazy{p: p}
+	}
 	p.src = sourceOf(source)
 	p.refetch = cfg.refetch
 	if cfg.resume != nil {
@@ -234,7 +248,7 @@ func newProducer(client *Client, ref *sharedRef, remote string, cfg Config, kind
 		return nil, err
 	}
 
-	if talkCfg != nil {
+	if talkCfg != nil || talkPending {
 		p.Medias = append(p.Medias, talkMedia())
 	}
 	if key != "" {

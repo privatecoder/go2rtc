@@ -13,13 +13,14 @@ import (
 	"github.com/pion/rtp"
 )
 
-const talkAbilityTimeout = 3 * time.Second
-
 // These are variables only so that tests do not have to wait for them.
 var (
+	// talkAbilityTimeout: how long the camera gets to answer the talk query.
+	talkAbilityTimeout = 3 * time.Second
 	// talkIdle: an owner that gets no audio for this long ends its camera
 	// session (a muted or disconnected microphone), and another talker that
-	// does deliver audio may take over. The same track starts a new session
+	// does deliver sound may take over (digital silence is no audio, see
+	// talkSilenceTail). The same track starts a new session
 	// with its next packet.
 	talkIdle = 2 * time.Second
 	// talkRetire: a talker that was silent this long and does not own the
@@ -29,21 +30,136 @@ var (
 	// talkDrain: after the last block was played the camera gets this much
 	// time before the reset, which would cut off what is still playing.
 	talkDrain = 100 * time.Millisecond
+	// talkSilenceTail: digital silence is still forwarded this long after the
+	// last sound, so pauses inside speech stay continuous on the camera.
+	// Later silence neither starts a session nor keeps one alive.
+	talkSilenceTail = 2 * time.Second
+	// talkRetryEvery: a camera that did not answer the talk query is asked
+	// again at most this often, when a microphone sends audio.
+	talkRetryEvery = 30 * time.Second
 )
 
-// probeTalk asks the camera for its talk format, best effort: a camera
-// without talk (or one that does not answer) just gets no backchannel.
-func probeTalk(client *Client) *TalkConfig {
-	ability, err := client.getTalkAbility(talkAbilityTimeout)
+// talkQuietLevel: a payload whose decoded samples all lie within this range
+// is digital silence (a muted browser keeps sending it).
+const talkQuietLevel = 16
+
+// talkOutcome is what a talk query came to.
+type talkOutcome uint8
+
+const (
+	talkOK      talkOutcome = iota // a usable config
+	talkNone                       // the camera has no usable talk (error reply, no ability, unusable format)
+	talkTimeout                    // no answer in time
+	talkAborted                    // cut short (transport closed, canceled, write failure): says nothing about the camera
+)
+
+// probeTalk asks the camera for its talk format, best effort. The caller
+// decides what a timeout means; cancel (may be nil) cuts the wait short.
+func probeTalk(client *Client, cancel <-chan struct{}) (*TalkConfig, talkOutcome) {
+	ability, err := client.getTalkAbilityCancel(talkAbilityTimeout, cancel)
 	if err != nil {
-		return nil
+		switch {
+		case errors.Is(err, ErrTimeout):
+			return nil, talkTimeout
+		case errors.Is(err, errNoTalkAbility):
+			client.cfg.Log.Debugf("no backchannel: %v", err)
+			return nil, talkNone
+		}
+		return nil, talkAborted
 	}
 	cfg, err := NewTalkConfig(ability, client.cfg.Channel)
 	if err != nil {
 		client.cfg.Log.Debugf("no backchannel: %v", err)
-		return nil
+		return nil, talkNone
 	}
-	return cfg
+	rate, dataBytes, _ := TalkFormat(cfg)
+	client.cfg.Log.Debugf("talk: rate %d Hz, block %d bytes (%d data), duplex %s, mode %s", rate, dataBytes+4, dataBytes, cfg.Duplex, cfg.AudioStreamMode)
+	return cfg, talkOK
+}
+
+// talkLazy resolves the talk config of a producer whose camera did not answer
+// the query when it was created. Talkers call resolve from their worker
+// goroutine; one query runs at a time for all of them.
+type talkLazy struct {
+	p *Producer
+
+	mu      sync.Mutex
+	cfg     *TalkConfig   // a usable config, cached
+	none    bool          // the camera has no usable talk, cached
+	busy    chan struct{} // closed when the running query ended
+	lastTry time.Time
+	stopped bool // the producer ends: no new query
+}
+
+// stop forbids any further query; waiters and a running query are ended by
+// their cancel channels.
+func (l *talkLazy) stop() {
+	l.mu.Lock()
+	l.stopped = true
+	l.mu.Unlock()
+}
+
+// isNone reports a cached "the camera has no usable talk".
+func (l *talkLazy) isNone() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.none
+}
+
+// resolve returns the config, or nil when there is none (yet): no talk at
+// all, a camera that is still not answering (asked again after
+// talkRetryEvery), or a stop.
+func (l *talkLazy) resolve(cancel <-chan struct{}) *TalkConfig {
+	client := l.p.client
+	for {
+		l.mu.Lock()
+		if l.cfg != nil || l.none {
+			cfg := l.cfg
+			l.mu.Unlock()
+			return cfg
+		}
+		if l.stopped {
+			l.mu.Unlock()
+			return nil
+		}
+		if busy := l.busy; busy != nil {
+			l.mu.Unlock()
+			select {
+			case <-busy:
+				continue
+			case <-cancel:
+				return nil
+			case <-client.Done():
+				return nil
+			}
+		}
+		if !l.lastTry.IsZero() && time.Since(l.lastTry) < talkRetryEvery {
+			l.mu.Unlock()
+			return nil
+		}
+		l.busy = make(chan struct{})
+		l.lastTry = time.Now()
+		l.mu.Unlock()
+
+		cfg, outcome := probeTalk(client, cancel)
+
+		l.mu.Lock()
+		switch outcome {
+		case talkOK:
+			l.cfg = cfg
+		case talkNone:
+			l.none = true
+		case talkAborted:
+			l.lastTry = time.Time{} // nothing was learned, the next one may ask
+		}
+		close(l.busy)
+		l.busy = nil
+		l.mu.Unlock()
+		if outcome == talkNone {
+			client.cfg.Log.Warnf("talk: the camera has no usable talk, microphone audio is dropped")
+		}
+		return cfg
+	}
 }
 
 // talkMedia is the sendonly media a camera with talk offers.
@@ -64,16 +180,45 @@ func talkMedia() *core.Media {
 // AddTrack only registers. The session is claimed by the first talker that
 // delivers audio; the most recent audio wins: a talker whose owner has been
 // silent for talkIdle takes the session over, the old session is ended
-// gracefully first. go2rtc replays every microphone it ever attached on a
+// gracefully first. Only sound counts (a muted browser keeps sending digital
+// silence), see talkQuietLevel. go2rtc replays every microphone it ever attached on a
 // reconnect, in order, and ignores errors, so a historical one must neither
 // take the session nor make the current one fail.
+//
+// Registration, pruning and stopping are per producer, but the camera's talk
+// slot is per client (the streams of a shared connection use one slot): its
+// owner is kept in Client.talkSlot, so a talker of another stream can ask the
+// owner to yield too.
 type talkHub struct {
 	p *Producer
 
 	mu      sync.Mutex
 	talkers []*talker
-	owner   *talker
 	closed  bool
+}
+
+// talkSlot is the owner of a client's talk slot. A talker's released channel
+// (made when it claims) is guarded by the slot's mutex.
+type talkSlot struct {
+	mu    sync.Mutex
+	owner *talker
+}
+
+// give frees the slot if t holds it.
+func (s *talkSlot) give(t *talker) {
+	s.mu.Lock()
+	if s.owner == t {
+		s.owner = nil
+		close(t.released)
+	}
+	s.mu.Unlock()
+}
+
+// current is the owner of the slot.
+func (s *talkSlot) current() *talker {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.owner
 }
 
 func (h *talkHub) register(t *talker) bool {
@@ -95,39 +240,50 @@ func (h *talkHub) remove(t *talker) {
 			break
 		}
 	}
-	if h.owner == t {
-		h.owner = nil
-		close(t.released)
-	}
 	h.mu.Unlock()
+	h.p.client.talkSlot.give(t)
 }
 
+var beforeTalkYieldCheck func(*talkHub) // test hook, nil in production
+
 // claim makes t the owner of the camera session if nobody is, or if the owner
-// has been silent for talkIdle (then it is asked to end its session first).
+// has had no sound for talkIdle (then it is asked to end its session first).
 func (h *talkHub) claim(t *talker) bool {
+	slot := &h.p.client.talkSlot
 	for {
+		// Hold slot then hub through the grant or yield request so cancelAll
+		// cannot close the contender's hub midway through the decision.
+		slot.mu.Lock()
 		h.mu.Lock()
 		if h.closed {
 			h.mu.Unlock()
+			slot.mu.Unlock()
 			return false
 		}
-		owner := h.owner
+		owner := slot.owner
 		if owner == nil || owner == t {
-			h.owner = t
+			slot.owner = t
 			t.released = make(chan struct{})
 			h.mu.Unlock()
+			slot.mu.Unlock()
 			return true
 		}
-		silent := time.Since(time.Unix(0, owner.lastAudio.Load())) >= talkIdle
+		if beforeTalkYieldCheck != nil {
+			beforeTalkYieldCheck(h)
+		}
+		silent := time.Since(time.Unix(0, owner.lastSound.Load())) >= talkIdle
 		released := owner.released
+		if silent {
+			select {
+			case owner.yield <- struct{}{}: // never blocks
+			default:
+			}
+		}
 		h.mu.Unlock()
+		slot.mu.Unlock()
 
 		if !silent {
 			return false // somebody is talking, this one waits for its turn
-		}
-		select {
-		case owner.yield <- struct{}{}:
-		default:
 		}
 		select {
 		case <-released:
@@ -140,22 +296,17 @@ func (h *talkHub) claim(t *talker) bool {
 }
 
 // release gives up ownership.
-func (h *talkHub) release(t *talker) {
-	h.mu.Lock()
-	if h.owner == t {
-		h.owner = nil
-		close(t.released)
-	}
-	h.mu.Unlock()
-}
+func (h *talkHub) release(t *talker) { h.p.client.talkSlot.give(t) }
 
-// prune retires the talkers that were silent for talkRetire and are not the
-// owner: their tracks are long gone.
+// prune retires the talkers that delivered no packet for talkRetire and are
+// not the owner: their tracks are long gone. A connected but muted microphone
+// still delivers (silent) packets and stays.
 func (h *talkHub) prune() {
+	owner := h.p.client.talkSlot.current()
 	h.mu.Lock()
 	var old []*talker
 	for _, t := range h.talkers {
-		if t != h.owner && time.Since(time.Unix(0, t.lastAudio.Load())) >= talkRetire {
+		if t != owner && time.Since(time.Unix(0, t.lastPacket.Load())) >= talkRetire {
 			old = append(old, t)
 		}
 	}
@@ -194,6 +345,12 @@ func (h *talkHub) cancelAll(wait time.Duration) {
 	}
 }
 
+// talkPacket is one payload of the sender.
+type talkPacket struct {
+	b     []byte
+	quiet bool
+}
+
 // talker turns the G.711 of one consumer track into talk blocks. One worker
 // goroutine owns all of its conversion state; other goroutines only signal it
 // through channels.
@@ -205,23 +362,25 @@ type talker struct {
 	srcRate uint32
 	sender  *core.Sender
 
-	in       chan []byte   // G.711 payloads from the sender
-	closeReq chan struct{} // the sender was closed: end gracefully
-	cancel   chan struct{} // forced stop: abort at once
-	yield    chan struct{} // another talker wants the session
-	done     chan struct{} // the worker exited
-	released chan struct{} // closed when this talker gives up the session (guarded by hub.mu)
+	in       chan talkPacket // G.711 payloads from the sender
+	closeReq chan struct{}   // the sender was closed: end gracefully
+	cancel   chan struct{}   // forced stop: abort at once
+	yield    chan struct{}   // another talker wants the session
+	done     chan struct{}   // the worker exited
+	released chan struct{}   // closed when this talker gives up the session (guarded by the slot mutex)
 
 	cancelOnce, closeOnce sync.Once
-	lastAudio             atomic.Int64 // unix nanoseconds
+	lastPacket            atomic.Int64 // unix nanoseconds, any payload: for retiring dead tracks
+	lastSound             atomic.Int64 // unix nanoseconds, a non-quiet payload: for the takeover
 
 	// worker only
-	session *Talk
-	enc     ADPCMEncoder
-	rs      *resampler
-	samples []int16
-	next    time.Time // when the last block has played
-	warned  bool
+	cfgKnown bool // cfg is set (at once, or after the lazy query)
+	session  *Talk
+	enc      ADPCMEncoder
+	rs       *resampler
+	samples  []int16
+	next     time.Time // when the last block has played
+	warned   bool
 }
 
 func (t *talker) abort() { t.cancelOnce.Do(func() { close(t.cancel) }) }
@@ -231,7 +390,7 @@ func (t *talker) requestClose() { t.closeOnce.Do(func() { close(t.closeReq) }) }
 // AddTrack registers a microphone track for two-way audio. The camera's talk
 // session starts with the first audio that arrives, see talkHub.
 func (p *Producer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiver) error {
-	if p.talkCfg == nil {
+	if p.talkCfg == nil && (p.talkLazy == nil || p.talkLazy.isNone()) {
 		return errors.New("bc: camera does not support talk")
 	}
 	if track.Codec.Name == core.CodecAny {
@@ -241,11 +400,14 @@ func (p *Producer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
 	}
 
 	t := &talker{
-		h: p.hub, p: p, cfg: *p.talkCfg, srcRate: track.Codec.ClockRate,
-		in: make(chan []byte, 64), closeReq: make(chan struct{}), cancel: make(chan struct{}),
+		h: p.hub, p: p, srcRate: track.Codec.ClockRate,
+		in: make(chan talkPacket, 64), closeReq: make(chan struct{}), cancel: make(chan struct{}),
 		yield: make(chan struct{}, 1), done: make(chan struct{}),
 	}
-	t.lastAudio.Store(time.Now().UnixNano())
+	if p.talkCfg != nil {
+		t.cfg, t.cfgKnown = *p.talkCfg, true
+	}
+	t.lastPacket.Store(time.Now().UnixNano())
 	if t.srcRate == 0 {
 		t.srcRate = 8000
 	}
@@ -276,15 +438,27 @@ func (p *Producer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
 }
 
 // push is the sender's handler. It never blocks; a worker that cannot keep
-// up loses audio.
+// up loses audio. It tells sound from digital silence, which the worker drops
+// unless it is a pause inside speech.
 func (t *talker) push(packet *rtp.Packet) {
 	if len(packet.Payload) == 0 {
 		return
 	}
-	t.lastAudio.Store(time.Now().UnixNano())
+	now := time.Now().UnixNano()
+	t.lastPacket.Store(now)
+	quiet := true
+	for _, b := range packet.Payload {
+		if s := t.decode(b); s > talkQuietLevel || s < -talkQuietLevel {
+			quiet = false
+			break
+		}
+	}
+	if !quiet {
+		t.lastSound.Store(now)
+	}
 	b := append([]byte(nil), packet.Payload...)
 	select {
-	case t.in <- b:
+	case t.in <- talkPacket{b, quiet}:
 	default:
 	}
 }
@@ -349,9 +523,26 @@ func (t *talker) run() {
 }
 
 // handleAudio converts and sends one packet. It returns false when canceled.
-func (t *talker) handleAudio(g []byte, idle *time.Timer) bool {
-	if t.session == nil && !t.startSession() {
-		return !t.canceled()
+func (t *talker) handleAudio(pk talkPacket, idle *time.Timer) bool {
+	if pk.quiet && (t.session == nil || time.Since(time.Unix(0, t.lastSound.Load())) >= talkSilenceTail) {
+		return true // silence neither opens a session nor keeps one
+	}
+	g := pk.b
+	if t.session == nil {
+		if !t.cfgKnown {
+			ok, stale := t.resolveConfig()
+			if !ok {
+				return !t.canceled()
+			}
+			if stale {
+				// the wait was long: this payload and the queue are old
+				t.discardBacklog()
+				return true
+			}
+		}
+		if !t.startSession() {
+			return !t.canceled()
+		}
 	}
 	if !idle.Stop() {
 		select {
@@ -421,6 +612,19 @@ func (t *talker) startSession() bool {
 		t.rs = newResampler(t.srcRate, session.SampleRate)
 	}
 	return true
+}
+
+// resolveConfig gets the talk config from the producer's lazy query, here on
+// the worker so that nothing else waits for the camera. stale reports that it
+// took longer than talkStale: the audio that triggered it is old.
+func (t *talker) resolveConfig() (ok, stale bool) {
+	start := time.Now()
+	cfg := t.p.talkLazy.resolve(t.cancel)
+	if cfg == nil {
+		return false, false
+	}
+	t.cfg, t.cfgKnown = *cfg, true
+	return true, time.Since(start) > talkStale
 }
 
 func (t *talker) blockDuration() time.Duration {
@@ -555,7 +759,12 @@ func (t *talker) abortSession() { t.dropSession() }
 
 // stopTalk cancels every talker and waits briefly for their resets to be
 // queued. It never waits for the camera.
-func (p *Producer) stopTalk(wait time.Duration) { p.hub.cancelAll(wait) }
+func (p *Producer) stopTalk(wait time.Duration) {
+	if p.talkLazy != nil {
+		p.talkLazy.stop() // before the talkers end: no query may start meanwhile
+	}
+	p.hub.cancelAll(wait)
+}
 
 // MarshalJSON adds the bytes sent for talk, which are counted atomically, to
 // the connection info (core.Connection.Send is a plain int), and the camera's

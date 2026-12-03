@@ -34,6 +34,7 @@ URL-encode special characters in the password, for example `@` as `%40`.
 | `local_ip`   | IPv4 address                            | UID sources only: the address reported to Reolink's register server, default the local IPv4 the system routes towards it |
 | `broadcast`  | IPv4 addresses, comma separated         | UID sources only: where the LAN query goes (ports 2015 and 2018) instead of every interface's broadcast address |
 | `refetch`    | `1` (default off)                       | after a connection broke off, fill the gap from the camera's own buffer (see "Refetch" below)              |
+| `backchannel` | `0`, `false`, `no`, `off` (default on) | turns two-way audio off for this source: no talk query, no microphone (see "Two-way audio")               |
 | `sharedtcp`  | `1` (default off)                       | TCP sources only: the streams of one camera that all set it share one connection (see "Shared connection") |
 
 A host that is 10 or more capital letters and digits without a port is a UID, anything else is an address.
@@ -199,10 +200,19 @@ When a command fails, the client gets an ONVIF fault with a general text ("camer
 Cameras that report a talk format get a backchannel (PCMA or PCMU, 8000 Hz) that browsers and Home Assistant use through WebRTC. The audio
 is converted to the ADPCM format the camera asks for and sent in real time.
 
-- The talk session on the camera starts with the first audio, and ends after 2 seconds of silence (a muted microphone), when the
-  last bit of speech has been played out. The same microphone starts a new session when it speaks again.
+- The talk session on the camera starts with the first audio that has sound, and ends after about 4 seconds without sound (2 s of
+  digital silence is still passed on, so pauses inside speech stay continuous, then 2 s idle), when the last bit of speech has been
+  played out. A muted browser keeps sending digital silence (samples within +-16): that neither starts a session nor keeps one, so it
+  does not hold the camera's single talk slot. The same microphone starts a new session when it speaks again.
 - One microphone talks at a time: while one is speaking, others wait; the most recent one to speak after a pause gets the session.
+  A microphone that is connected but silent is not dropped, only tracks that stop delivering packets are.
 - Cameras without talk (or with a talk format other than ADPCM) simply have no backchannel.
+- A camera that does not answer the talk query within 3 seconds (slow, relay, just rebooted) still offers the microphone (an Info
+  line says so, once). The query is repeated when a microphone sends audio, at most every 30 seconds, and the session starts once
+  the camera answers. If it answers that it has no usable talk, that is logged once as a warning and the audio is dropped.
+- `backchannel=0` on a source: no talk query and no microphone for that stream (the camera stays untouched by talk). With `sharedtcp=1`
+  the main, sub and extern stream share one connection and therefore one talk slot; set `backchannel=0` on the profile that should not
+  offer a microphone. The option is not part of the shared connection key.
 
 ## Reconnects and cooldown
 
