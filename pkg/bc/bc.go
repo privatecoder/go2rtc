@@ -27,6 +27,11 @@ const discoveryTimeout = 30 * time.Second
 //	bc://user:pass@95270000ABCDEFGH?stream=sub&discovery=local|remote|map|relay&addr=192.168.1.20
 //	  &local_ip=192.168.1.10&broadcast=192.168.1.255,192.168.2.255
 //
+// backchannel=0 (also false, no, off) on a source turns two-way audio off for
+// it: no talk query, no microphone media. It is not part of the shared
+// connection key, so with sharedtcp=1 one stream can opt out while another
+// of the same camera offers talk (they share the camera's one talk slot).
+//
 // local_ip is the address reported to Reolink's register server (default: the
 // local IPv4 the system routes towards it), broadcast replaces the interface
 // broadcast addresses the LAN discovery asks (ports 2015 and 2018).
@@ -114,6 +119,7 @@ func parseSource(rawURL string) (u *url.URL, cfg Config, kind StreamKind, err er
 	}
 	password, _ := u.User.Password()
 	cfg = Config{Username: u.User.Username(), Password: password, Channel: channel, Encryption: enc, Name: u.Hostname(), camera: hostKey(u)}
+	cfg.noBackchannel = queryOff(query.Get("backchannel"))
 	return u, cfg, kind, nil
 }
 
@@ -207,6 +213,15 @@ func queryFlag(rawURL, name string) bool {
 	}
 	switch strings.ToLower(u.Query().Get(name)) {
 	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
+// queryOff reports whether an on-by-default option value turns it off.
+func queryOff(v string) bool {
+	switch strings.ToLower(v) {
+	case "0", "false", "no", "off":
 		return true
 	}
 	return false

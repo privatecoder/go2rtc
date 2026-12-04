@@ -46,6 +46,10 @@ type fakeCamera struct {
 	talkAbility *TalkAbility
 	talkFail    int // answer this many TalkConfigs with 422 before accepting
 
+	abilityIgnore int           // do not answer the first n ability queries
+	abilityDelay  time.Duration // the ability answers come late
+	abilityRefuse bool          // answer with 400 but still carry the TalkAbility body
+
 	// talk session model: with talkExclusive the camera has one session between
 	// an accepted config and the reset, a config while one is open gets 422 and
 	// a block outside a session is recorded as a violation
@@ -336,13 +340,29 @@ func (f *fakeCamera) serveConn(conn io.ReadWriteCloser) {
 			f.talkEvents = append(f.talkEvents, "ability")
 			f.eventAt = append(f.eventAt, time.Now())
 			ability := f.talkAbility
+			ignore := f.abilityIgnore > 0
+			if ignore {
+				f.abilityIgnore--
+			}
+			delay := f.abilityDelay
+			refuse := f.abilityRefuse
 			f.mu.Unlock()
+			if ignore {
+				continue
+			}
 			if ability == nil {
 				f.write(reply(m, 400))
 				continue
 			}
 			r := reply(m, 200)
+			if refuse {
+				r = reply(m, 400)
+			}
 			r.Body = &Body{TalkAbility: ability}
+			if delay > 0 {
+				time.AfterFunc(delay, func() { f.write(r) })
+				continue
+			}
 			f.write(r)
 
 		case MsgTalkConfig:
@@ -524,6 +544,17 @@ func (f *fakeCamera) events() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.talkEvents...)
+}
+
+// abilityQueries is how many talk ability queries (msg 10) arrived.
+func (f *fakeCamera) abilityQueries() int {
+	n := 0
+	for _, e := range f.events() {
+		if e == "ability" {
+			n++
+		}
+	}
+	return n
 }
 
 func (f *fakeCamera) blocks() []talkBlock {

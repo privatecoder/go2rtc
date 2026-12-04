@@ -153,16 +153,14 @@ func TestTakeoverFromASilentOwner(t *testing.T) {
 	p.hub.mu.Lock()
 	owner, newcomer = p.hub.talkers[0], p.hub.talkers[1]
 	p.hub.mu.Unlock()
-	require.Equal(t, owner, p.hub.owner)
+	require.Equal(t, owner, p.client.talkSlot.current())
 
-	owner.lastAudio.Store(time.Now().Add(-time.Second).UnixNano()) // silent for 1 s as far as the hub knows
+	owner.lastSound.Store(time.Now().Add(-time.Second).UnixNano()) // silent for 1 s as far as the hub knows
 	feed(b, tone(401, true))
 	require.Eventually(t, func() bool { return len(f.blocks()) == 2 }, 3*time.Second, 5*time.Millisecond)
 	require.Equal(t, []string{"config:200", "reset", "config:200"}, f.sessionEvents())
 	require.Empty(t, f.violationList())
-	p.hub.mu.Lock()
-	require.Equal(t, newcomer, p.hub.owner)
-	p.hub.mu.Unlock()
+	require.Equal(t, newcomer, p.client.talkSlot.current())
 }
 
 // --- F3: transitions are ordered

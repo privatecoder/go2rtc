@@ -126,6 +126,9 @@ type Config struct {
 	// producer whose connection broke off left, see refetch.go
 	refetch bool
 	resume  *handoff
+	// noBackchannel is set by Dial for a source with backchannel=0: the
+	// producer neither asks for the talk format nor offers a microphone
+	noBackchannel bool
 	// Log receives the diagnostics, default is the package level Log.
 	Log Logger
 }
@@ -181,6 +184,10 @@ type Client struct {
 	cfg   Config
 	conn  io.ReadWriteCloser
 	codec *Codec
+
+	// talkSlot is who owns the camera's one talk slot. It lives here, not in a
+	// producer's talkHub: the streams of a shared connection share the slot.
+	talkSlot talkSlot
 
 	wmu  sync.Mutex // encode and enqueue in one order
 	out  chan outItem
@@ -670,7 +677,16 @@ func (c *Client) GetTalkAbility() (*TalkAbility, error) {
 	return c.getTalkAbility(c.cfg.ReplyTimeout)
 }
 
+// errNoTalkAbility: the camera answered, but without a talk format.
+var errNoTalkAbility = errors.New("bc: no TalkAbility in reply")
+
 func (c *Client) getTalkAbility(timeout time.Duration) (*TalkAbility, error) {
+	return c.getTalkAbilityCancel(timeout, nil)
+}
+
+// getTalkAbilityCancel is getTalkAbility that also ends when cancel closes
+// (ErrCanceled).
+func (c *Client) getTalkAbilityCancel(timeout time.Duration, cancel <-chan struct{}) (*TalkAbility, error) {
 	sb, err := c.subscribeNew(MsgTalkAbility)
 	if err != nil {
 		return nil, err
@@ -683,12 +699,13 @@ func (c *Client) getTalkAbility(timeout time.Duration) (*TalkAbility, error) {
 	if err != nil {
 		return nil, err
 	}
-	r, err := sb.recv(timeout)
+	r, err := sb.recvCancel(timeout, cancel)
 	if err != nil {
 		return nil, err
 	}
-	if r.Body == nil || r.Body.TalkAbility == nil {
-		return nil, fmt.Errorf("bc: no TalkAbility in reply (code %d)", r.ResponseCode)
+	if r.ResponseCode != 200 || r.Body == nil || r.Body.TalkAbility == nil {
+		// a refusal counts even if it carries capability XML
+		return nil, fmt.Errorf("%w (code %d)", errNoTalkAbility, r.ResponseCode)
 	}
 	return r.Body.TalkAbility, nil
 }
